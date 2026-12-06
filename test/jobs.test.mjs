@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import extension from "../src/index.mjs";
+
+async function until(get, matches) {
+  const end = Date.now() + 5000;
+  let value;
+  do {
+    value = await get();
+    if (matches(value)) return value;
+    await delay(10);
+  } while (Date.now() < end);
+  assert.fail("Timed out waiting for " + JSON.stringify(value));
+}
+
+async function setup(t) {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-background-jobs-"));
+  const events = {},
+    tools = {};
+  extension({
+    events: { on() {}, emit() {} },
+    registerCommand() {},
+    on: (n, h) => {
+      events[n] = h;
+    },
+    registerTool: (t) => {
+      tools[t.name] = t;
+    },
+  });
+  const manager = { getSessionId: () => "test" };
+  events.session_start({}, { sessionManager: manager });
+  t.after(async () => {
+    await events.session_shutdown();
+    await rm(cwd, { force: true, recursive: true });
+  });
+  const call = async (name, args, dir = cwd) =>
+    (
+      await tools[name].execute("test", args, undefined, undefined, {
+        cwd: dir,
+        sessionManager: manager,
+      })
+    ).structuredContent;
+  const read = (id, cursor) => call("background_read", { id, cursor });
+  return {
+    cwd,
+    call,
+    read,
+    start: async (command) => (await call("background_run", { command })).id,
+    end: (id) =>
+      until(
+        () => read(id),
+        (r) => r.state === "finished",
+      ),
+    cancel: (id) => call("background_cancel", { id }),
+    warm: () => events.cache_warming_decision({ action: "stop" }),
+    events,
+  };
+}
+
+test("a handle runs once, returns both streams and the exit code, and supports incremental reads", async (t) => {
+  const p = await setup(t);
+  const id = await p.start(
+    "echo once >> count; printf ready; while ! test -f go; do sleep .02; done; printf done >&2; exit 7",
+  );
+  const a = await until(
+    () => p.read(id),
+    (r) => r.output === "ready",
+  );
+  assert.equal(a.state, "running");
+  assert.equal((await p.read(id, a.cursor)).output, "");
+  await writeFile(join(p.cwd, "go"), "");
+  assert.equal((await p.end(id)).exitCode, 7);
+  const b = await p.read(id, a.cursor);
+  assert.deepEqual([b.output, b.dropped, b.signal], ["done", 0, null]);
+  assert.deepEqual(await p.read(id, a.cursor), b);
+  assert.equal(
+    (await p.end(await p.start("wc -l < count"))).output.trim(),
+    "1",
+  );
+  assert.equal((await p.cancel(id)).changed, false);
+});
+
+test("bounded output says how much was lost and preserves non-ASCII text", async (t) => {
+  const p = await setup(t);
+  const id = await p.start(
+    "head -c 100000 /dev/zero | tr '\\0' x; printf '🐈ok'",
+  );
+  const r = await p.end(id);
+  assert.equal(r.cursor, 100004);
+  assert.equal(r.dropped + r.output.length, r.cursor);
+  assert.ok(r.output.length <= 16384);
+  assert.ok(r.output.endsWith("🐈ok"));
+  assert.equal((await p.read(id, r.cursor - 2)).output, "ok");
+  await assert.rejects(p.read(id, r.cursor + 1), /outside available range/);
+});
+
+test("cancel signals the group; only live commands request warming", async (t) => {
+  const p = await setup(t);
+  assert.equal(p.warm(), undefined);
+  const id = await p.start("sleep 60 & printf '%s\\n' $!; wait");
+  const sibling = await p.start("exec sleep 60");
+  const { output } = await until(
+    () => p.read(id),
+    (r) => /^\d+\n$/.test(r.output),
+  );
+  const child = Number(output);
+  assert.deepEqual(p.warm(), { action: "warm" });
+  assert.equal((await p.cancel(id)).changed, true);
+  assert.equal((await p.end(id)).signal, "SIGKILL");
+  assert.deepEqual(p.warm(), { action: "warm" });
+  await p.cancel(sibling);
+  await p.end(sibling);
+  assert.equal(p.warm(), undefined);
+  if (process.platform === "linux") {
+    const { readFile } = await import("node:fs/promises");
+    await until(
+      async () => {
+        try {
+          return (await readFile("/proc/" + child + "/stat", "utf8")).split(
+            ") ",
+          )[1][0];
+        } catch (e) {
+          if (e.code === "ENOENT") return "gone";
+          throw e;
+        }
+      },
+      (state) => state === "gone" || state === "Z",
+    );
+  }
+});
+
+test("a descendant in another group cannot hold the handle open", async (t) => {
+  const p = await setup(t);
+  const id = await p.start(
+    `node -e 'const s=require("node:child_process").spawn("sleep",["15"],{stdio:"inherit",detached:true});console.log(s.pid);s.unref()'; exit 7`,
+  );
+  const pid = Number(
+    (
+      await until(
+        () => p.read(id),
+        (r) => Number(r.output.trim()) > 0,
+      )
+    ).output,
+  );
+  t.after(() => {
+    try {
+      process.kill(pid);
+    } catch (e) {
+      if (e.code !== "ESRCH") throw e;
+    }
+  });
+  const result = await p.end(id);
+  assert.equal(result.exitCode, 7);
+  process.kill(pid, 0);
+  assert.equal(p.warm(), undefined);
+});
+
+test("exit drains a final burst before returning the terminal status", async (t) => {
+  const p = await setup(t);
+  const id = await p.start(
+    `node -e 'process.stdout.write("A".repeat(262144) + "FINAL")'`,
+  );
+  const r = await p.end(id);
+  assert.equal(r.cursor, 262149);
+  assert.equal(r.output, "A".repeat(16379) + "FINAL");
+});
+
+test("failed launch becomes a terminal result", async (t) => {
+  const p = await setup(t);
+  const { id } = await p.call(
+    "background_run",
+    { command: "true" },
+    join(p.cwd, "missing"),
+  );
+  const r = await p.end(id);
+  assert.equal(r.reason, "start_error");
+  assert.match(r.error, /ENOENT/);
+  assert.equal(p.warm(), undefined);
+});
+
+test("branch navigation and shutdown retire handles and warming", async (t) => {
+  const p = await setup(t);
+  for (const event of ["session_tree", "session_shutdown"]) {
+    const id = await p.start("exec sleep 60");
+    await p.events[event]();
+    await assert.rejects(p.read(id), /unknown or expired/);
+    assert.equal(p.warm(), undefined);
+  }
+});
+
+test("old completions expire without evicting live work", async (t) => {
+  const p = await setup(t);
+  const live = await p.start("exec sleep 60");
+  const first = await p.start("true");
+  await p.end(first);
+  for (let i = 0; i < 32; ++i) await p.end(await p.start("true"));
+  await assert.rejects(p.read(first), /unknown or expired/);
+  assert.equal((await p.read(live)).state, "running");
+});

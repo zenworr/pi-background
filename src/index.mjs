@@ -1,0 +1,208 @@
+import { Type as T } from "typebox";
+import { Text, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { controller } from "./controller.mjs";
+import { clean } from "./notices.mjs";
+const str = T.String({ minLength: 1 }),
+  opt = T.Optional,
+  sec = opt(T.Integer({ minimum: 1, maximum: 604800 })),
+  label = opt(T.String({ maxLength: 80 }));
+const object = (p) => T.Object(p, { additionalProperties: false }),
+  kind = T.Union([T.Literal("job"), T.Literal("watch")]);
+const namespace = {
+  name: "background",
+  description: "Session-local jobs and one-shot result watches.",
+};
+const meta = {
+  id: str,
+  kind,
+  state: str,
+  startedAt: T.Number(),
+  linkedJobId: opt(str),
+  endedAt: opt(T.Number()),
+  noticeState: opt(str),
+  outcome: opt(str),
+  label,
+};
+const nullable = (s) => T.Union([s, T.Null()]);
+const outputs = {
+  background_run: object({ id: str, watchId: opt(str) }),
+  background_watch: object({ id: str }),
+  background_cancel: object({
+    id: str,
+    kind,
+    changed: T.Boolean(),
+    state: str,
+  }),
+  background_list: object({ items: T.Array(object(meta)), warning: opt(str) }),
+  background_read: T.Object({
+    ...meta,
+    output: opt(T.String()),
+    cursor: opt(T.Integer()),
+    dropped: opt(T.Integer()),
+    outputIncomplete: opt(T.Boolean()),
+    exitCode: opt(nullable(T.Integer())),
+    signal: opt(nullable(str)),
+    durationMs: opt(T.Number()),
+    error: opt(str),
+    reason: opt(str),
+    source: opt(str),
+    noticeState: opt(str),
+    outcome: opt(str),
+    evidence: opt(T.String()),
+  }),
+};
+function display(text) {
+  return clean(stripTerminalSequences(text));
+}
+export default function background(pi) {
+  const c = controller(pi);
+  function register(name, title, description, parameters, fn, extras = {}) {
+    pi.registerTool({
+      name,
+      namespace,
+      label: title,
+      description,
+      promptSnippet: title,
+      outputSchema: outputs[name],
+      renderResult(result, options, theme, context) {
+        const component = context.lastComponent ?? new Text("", 0, 0),
+          v = result.structuredContent;
+        const summary = v?.items
+          ? `${v.items.length} activities`
+          : v?.id
+            ? `${v.id} · ${v.reason ?? v.outcome ?? v.state ?? "registered"}`
+            : undefined;
+        const raw = result.content?.find((b) => b.type === "text")?.text ?? "";
+        component.setText(
+          options.expanded || !summary
+            ? display(raw)
+            : theme.fg("muted", display(summary)),
+        );
+        return component;
+      },
+      parameters,
+      ...extras,
+      async execute(_, p, signal, _update, ctx) {
+        signal?.throwIfAborted();
+        if (p.label && clean(p.label) !== p.label)
+          throw Error("invalid: plain text label required");
+        const value = await fn(p, ctx, signal);
+        return {
+          content: [{ type: "text", text: JSON.stringify(value) }],
+          details: {},
+          structuredContent: value,
+        };
+      },
+    });
+  }
+  register(
+    "background_run",
+    "Start a background Bash job",
+    "Run once in the session directory. Optional wakeOnExit creates an event-driven completion watch. No stdin or terminal.",
+    object({
+      command: str,
+      label,
+      wakeOnExit: opt(T.Boolean()),
+      timeoutSeconds: sec,
+    }),
+    c.start,
+    {
+      promptGuidelines: [
+        "Use background_run with wakeOnExit for a finite job whose result should resume this session. Omit it to run silently. Use ordinary Bash when you need the result immediately.",
+      ],
+    },
+  );
+  register(
+    "background_watch",
+    "Wake on a job exit or a matching tool result",
+    "Supply jobId alone for event-driven completion, or tool, args and a jq filter. First non-null result wakes once (false matches). Tool polls never overlap. Default interval: 60 s.",
+    object({
+      jobId: opt(str),
+      tool: opt(str),
+      args: opt(T.Object({}, { additionalProperties: true })),
+      filter: opt(str),
+      label,
+      intervalSeconds: sec,
+      timeoutSeconds: sec,
+    }),
+    (p, ctx, s) => {
+      if (
+        p.jobId
+          ? p.tool !== undefined ||
+            p.args !== undefined ||
+            p.filter !== undefined ||
+            p.intervalSeconds !== undefined
+          : !p.tool || !p.args || !p.filter
+      )
+        throw Error("invalid: choose jobId or tool, args and filter");
+      return c.watch(p, ctx, s);
+    },
+    {
+      reachesTools: (p) => (typeof p.tool === "string" ? [p.tool] : []),
+      promptGuidelines: [
+        "Use background_watch on a repeatable result reader, not the action that starts work. Monitor open-ended waits only when explicitly requested.",
+      ],
+    },
+  );
+  register(
+    "background_list",
+    "List background activities",
+    "List this branch’s jobs and watches. Finished records are opt-in.",
+    object({ kind: opt(kind), includeFinished: opt(T.Boolean()) }),
+    c.list,
+    { annotations: { readOnlyHint: true } },
+  );
+  register(
+    "background_read",
+    "Read a background result",
+    "Read job output and exit state or selected watch evidence. Pass the last job cursor for new output; dropped counts unavailable UTF-16 units.",
+    object({
+      id: str,
+      cursor: opt(T.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
+    }),
+    c.read,
+    { annotations: { readOnlyHint: true } },
+  );
+  register(
+    "background_cancel",
+    "Stop a job or cancel an unsent wake",
+    "A watch ID stops waiting, not the job. A job ID stops its process group and suppresses its unsent exit wake.",
+    object({ id: str }),
+    c.cancel,
+  );
+  pi.registerMessageRenderer?.(
+    "pi-background:notice:v1",
+    (message, options, theme) => {
+      const rows = String(message.content).split("\n"); // first line is provenance
+      const text = options.expanded
+        ? String(message.content)
+        : rows
+            .slice(1)
+            .map((row) => {
+              try {
+                const v = JSON.parse(row);
+                return `Background · ${v.id} · ${v.outcome}`;
+              } catch {
+                return "Background · result";
+              }
+            })
+            .join("\n");
+      return new Text(
+        theme.fg(options.expanded ? "text" : "accent", display(text)),
+        0,
+        0,
+      );
+    },
+  );
+  pi.registerCommand("background", {
+    description: "Inspect jobs and watches for this branch",
+    handler: async (_, ctx) => {
+      if (ctx.mode !== "tui") {
+        ctx.ui.notify("Use background_list in this mode", "info");
+        return;
+      }
+      const { inspect } = await import("./inspect.mjs");
+      await inspect(ctx, c, pi.events);
+    },
+  });
+}
