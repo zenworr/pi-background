@@ -1,5 +1,5 @@
 // Isolate extension pipe cost from terminal drawing. Not a substitute for PTY latency.
-import extension from "../src/index.mjs";
+import extension from "../src/index.ts";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { performance } from "node:perf_hooks";

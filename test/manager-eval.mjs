@@ -12,8 +12,8 @@ import {
   SettingsManager,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import { evaluate, resolveSelection } from "../src/manager.mjs";
-import { project } from "../src/sample.mjs";
+import { evaluate, resolveSelection } from "../src/manager.ts";
+import { project } from "../src/sample.ts";
 const cwd = await mkdtemp(join(tmpdir(), "pi-bg-manager-eval-"));
 const providerPath = process.env.BACKGROUND_EVAL_EXTENSION;
 assert(

@@ -4,9 +4,9 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { controller } from "../src/controller.mjs";
-import { delivery } from "../src/notices.mjs";
-import { evaluate, resolveSelection } from "../src/manager.mjs";
+import { controller } from "../src/controller.ts";
+import { delivery } from "../src/notices.ts";
+import { evaluate, resolveSelection } from "../src/manager.ts";
 const wait = async (f) => {
   const end = Date.now() + 6000;
   while (!f()) {

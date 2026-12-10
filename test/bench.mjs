@@ -19,7 +19,7 @@ try {
         noThemes: true,
         noPromptTemplates: true,
         noContextFiles: true,
-        additionalExtensionPaths: n ? [resolve("src/index.mjs")] : [],
+        additionalExtensionPaths: n ? [resolve("src/index.ts")] : [],
         settingsManager: SettingsManager.inMemory({}),
       });
       const start = performance.now();

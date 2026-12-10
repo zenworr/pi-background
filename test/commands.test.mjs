@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import extension from "../src/index.mjs";
+import extension from "../src/index.ts";
 
 test("background menu and direct commands share status and model actions", async () => {
   const commands = new Map();
@@ -15,6 +15,10 @@ test("background menu and direct commands share status and model actions", async
     cmd.getArgumentCompletions("s").map((a) => a.value),
     ["status"],
   );
+  assert.equal(cmd.getArgumentCompletions("").length, 3);
+  // A complete subcommand must not keep a completion open; Pi would apply it instead of running.
+  assert.equal(cmd.getArgumentCompletions("status"), null);
+  assert.equal(cmd.getArgumentCompletions("model openai/"), null);
   let choice,
     inspected = 0;
   const prompts = [];

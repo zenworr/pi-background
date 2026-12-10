@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { CHANGED, REQUEST } from "./status.mjs";
-import { delivery, clip } from "./notices.mjs";
-import { readOutput } from "./output.mjs";
+import { delivery, clip } from "./notices.ts";
+import { readOutput } from "./output.ts";
 const metadata = (x) => ({
   id: x.id,
   kind: x.kind,
@@ -59,9 +60,7 @@ export function controller(pi) {
     const counts = Object.freeze({
       runningJobs: js.length,
       waitingWatches: ws.filter((w) => w.state === "waiting").length,
-      readyNotices:
-        ws.filter((w) => w.state === "ready").length +
-        Number(notices.pending()),
+      readyNotices: ws.filter((w) => w.state === "ready").length,
       inFlightSamples: samples,
       pendingCleanup,
     });
@@ -72,10 +71,11 @@ export function controller(pi) {
       generation,
       revision,
       counts,
+      // An outstanding compaction or activation is work even when it holds no ready notice itself.
       quiescence:
         uncertain || closing
           ? "unknown"
-          : Object.values(counts).some(Boolean)
+          : Object.values(counts).some(Boolean) || notices.pending()
             ? "busy"
             : "idle",
       items: Object.freeze(
@@ -259,7 +259,7 @@ export function controller(pi) {
       180000,
     ).unref();
     try {
-      const { evaluate } = await import("./manager.mjs");
+      const { evaluate } = await import("./manager.ts");
       signal.throwIfAborted();
       const d = await inspection.run(true, () =>
         evaluate({
@@ -321,14 +321,15 @@ export function controller(pi) {
         return w.manager
           ? quiet(w, "blocked", "Probe tool returned an error")
           : finish(w, "tool_error", "Source tool returned an error");
-      const { sampleValue, project } = await import("./sample.mjs");
+      const { sampleValue, project } = await import("./sample.ts");
       signal.throwIfAborted();
       const value = sampleValue(result);
       const hit = await projectSlot(() => project(filter, value, signal));
       if (signal.aborted) return;
       if (hit && w.manager) {
-        // A broad predicate may remain true for hours. Don't buy another evaluation for the same observation.
-        const signature = JSON.stringify([w.probe, args, hit]);
+        // A broad predicate may remain true for hours. Don't buy another evaluation for the same observation
+        // of the same probe. The filter is part of the identity: a new predicate is a new question.
+        const signature = JSON.stringify([w.probe, args, filter, hit]);
         if (w.manager.lastHit === signature) {
           queue(w, w.interval * 1000);
           return;
@@ -364,7 +365,7 @@ export function controller(pi) {
   async function start(p, c, signal) {
     externalControl();
     const gen = generation;
-    const { run } = await import("./run.mjs");
+    const { run } = await import("./run.ts");
     signal?.throwIfAborted();
     assertOwner(c);
     if (gen !== generation) fail("unavailable: session changed");
@@ -418,7 +419,7 @@ export function controller(pi) {
     if (p.intent !== undefined) {
       if (!p.intent.trim() || Buffer.byteLength(p.intent) > 4096)
         fail("invalid: intent must be 1..4096 bytes");
-      const { selection } = await import("./manager.mjs");
+      const { selection } = await import("./manager.ts");
       managed = {
         intent: p.intent,
         manager: { selected: await selection(c) },
@@ -444,7 +445,7 @@ export function controller(pi) {
       queue(w, 0);
       return { id: w.id };
     }
-    const { bounded } = await import("./sample.mjs");
+    const { bounded } = await import("./sample.ts");
     signal?.throwIfAborted();
     assertOwner(c);
     if (gen !== generation) fail("unavailable: session changed");
@@ -504,8 +505,9 @@ export function controller(pi) {
       x.endedAt = Date.now();
       did = true;
       prune("watch");
-    } else if (x.kind === "job" && x.state !== "finished") {
-      did = !!x.stop?.("cancelled");
+    } else if (x.kind === "job") {
+      // A finished job can still have an unsent exit wake; cancelling the job suppresses it too.
+      if (x.state !== "finished") did = !!x.stop?.("cancelled");
       if (records.has(x.link)) did = cancel({ id: x.link }).changed || did;
     }
     changed();
@@ -534,14 +536,30 @@ export function controller(pi) {
     if (ctx) pi.events.emit(CHANGED, snapshot());
     if (shutdown) ctx = undefined;
   }
+  // SDK hosts may dispose a session without emitting session_shutdown. Pi runs registered session
+  // resource cleanups from AgentSession.dispose(), so jobs never outlive the session that owns them.
+  let offDispose;
   pi.on("session_start", (_, c) => {
     ctx = c;
     sessionId = c.sessionManager.getSessionId();
     closing = false;
+    offDispose?.();
+    const owner = sessionId;
+    offDispose = registerSessionResourceCleanup((id) => {
+      if (id !== owner) return;
+      offDispose?.();
+      offDispose = undefined;
+      ctx = undefined;
+      void reset(true);
+    });
     changed();
   });
   pi.on("session_tree", () => reset(false));
-  pi.on("session_shutdown", () => reset(true));
+  pi.on("session_shutdown", () => {
+    offDispose?.();
+    offDispose = undefined;
+    return reset(true);
+  });
   pi.on("cache_warming_decision", () =>
     warming > 0 ? { action: "warm" } : undefined,
   );

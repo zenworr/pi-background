@@ -6,8 +6,8 @@ import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { readFile, mkdir, writeFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { sampleValue, bounded, project } from "./sample.mjs";
-import { clip } from "./notices.mjs";
+import { sampleValue, bounded, project } from "./sample.ts";
+import { clip } from "./notices.ts";
 
 // Only the user-facing command persists a selection. No fallback to the creator's model.
 const filename = () => join(getAgentDir(), "background-manager.json");
@@ -100,7 +100,7 @@ const instruction = `You are a background watch manager. Decide whether the crea
 {"action":"wake","note":"what needs the creator's attention and why"};
 {"action":"finish","note":"why no attention is needed"};
 {"action":"blocked","note":"why evaluation cannot proceed"};
-{"action":"rearm","tool":"reader","args":{},"filter":"jq selecting the next meaningful result","note":"short state for next evaluation"}. Probe checks are free of model calls; jq must output nothing or null while waiting (false is a match). For a small stable tool result you already inspected, omit filter to re-evaluate when that result changes. Prefer the reader that will show the actual new outcome (not a completed attempt that never changes). Do not use a filter that matches the current state. When no useful probe exists rearm with {"action":"rearm","afterSeconds":NUMBER,"note":"..."} instead. Do not retry a completed job. Only wake for the creator's intent.`;
+{"action":"rearm","tool":"reader","args":{},"filter":"jq selecting the next meaningful result","note":"short state for next evaluation"}. Probe checks are free of model calls; jq must output nothing or null while waiting (false is a match). For a small tool result you already inspected, omit filter to re-evaluate on any change; prefer this whenever you cannot list every future value that matters (a too-narrow filter silently misses outcomes). Prefer the reader that will show the actual new outcome (not a completed attempt that never changes). Do not use a filter that matches the current state. When no useful probe exists rearm with {"action":"rearm","afterSeconds":NUMBER,"note":"..."} instead. Do not retry a completed job. Only wake for the creator's intent.`;
 export async function evaluate({
   c,
   selected,

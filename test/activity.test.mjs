@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import extension from "../src/index.mjs";
+import extension from "../src/index.ts";
 import { REQUEST, CHANGED } from "../src/status.mjs";
-import { bounded } from "../src/sample.mjs";
+import { bounded } from "../src/sample.ts";
 function fixture(t, executeTool) {
   const handlers = new Map(),
     ev = new Map(),

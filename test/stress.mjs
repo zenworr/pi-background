@@ -1,4 +1,4 @@
-import { controller } from "../src/controller.mjs";
+import { controller } from "../src/controller.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
 const handlers = {},

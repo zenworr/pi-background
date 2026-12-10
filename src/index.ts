@@ -1,7 +1,7 @@
 import { Type as T } from "typebox";
 import { Text, stripTerminalSequences } from "@earendil-works/pi-tui";
-import { controller } from "./controller.mjs";
-import { clean } from "./notices.mjs";
+import { controller } from "./controller.ts";
+import { clean } from "./notices.ts";
 const str = T.String({ minLength: 1 }),
   opt = T.Optional,
   sec = opt(T.Integer({ minimum: 1, maximum: 604800 })),
@@ -86,6 +86,10 @@ export default function background(pi) {
         signal?.throwIfAborted();
         if (p.label && clean(p.label) !== p.label)
           throw Error("invalid: plain text label required");
+        // Reads answer from memory. Yield to the event loop first so a Code Mode script that polls in a
+        // loop lets process exits, output and timers advance instead of starving the whole session.
+        if (name === "background_read" || name === "background_list")
+          await new Promise((r) => setImmediate(r));
         const value = await fn(p, ctx, signal);
         return {
           content: [{ type: "text", text: JSON.stringify(value) }],
@@ -210,16 +214,51 @@ export default function background(pi) {
   pi.registerCommand("background-retry", {
     description:
       "Retry pending background delivery after compaction was declined or failed",
-    handler: async () => c.retry(),
+    handler: async (_args, ctx) => retry(ctx),
   });
   const actions = [
     { value: "status", label: "Status — inspect jobs and watches" },
     { value: "model", label: "Model — configure manager model and effort" },
+    { value: "retry", label: "Retry — deliver results held after compaction" },
   ];
+  function retry(ctx) {
+    const n = c.retry();
+    const text = n
+      ? `Retrying delivery of ${n} background result${n === 1 ? "" : "s"}`
+      : "No background results are waiting for delivery";
+    if (ctx.mode === "print") process.stdout.write(text + "\n");
+    else ctx.ui.notify(text, "info");
+  }
+  // Text summary for modes without the TUI inspector.
+  function summary() {
+    const { items, warning } = c.list({ includeFinished: false });
+    const rows = items.map(
+      (x) =>
+        `${x.kind} ${x.state} ${x.label ? clean(x.label) + " " : ""}${x.id}`,
+    );
+    return [
+      warning,
+      rows.length ? rows.join("\n") : "No activity on this branch",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
   pi.registerCommand("background", {
     description: "Background status and manager settings",
-    getArgumentCompletions: (prefix) =>
-      actions.filter((a) => a.value.startsWith(prefix)),
+    // Offer only unfinished subcommand names. Pi applies a visible completion on Enter instead of running
+    // the command, so a fully typed `/background status` must not show one.
+    getArgumentCompletions: (prefix) => {
+      const matches = actions.filter(
+        (a) => a.value.startsWith(prefix) && a.value !== prefix,
+      );
+      return /\s/.test(prefix) || !matches.length
+        ? null
+        : matches.map((a) => ({
+            value: a.value,
+            label: a.value,
+            description: a.label.split(" — ")[1],
+          }));
+    },
     handler: async (args, ctx) => {
       let [action, ...rest] = args.trim().split(/\s+/);
       if (!action && ctx.mode === "tui") {
@@ -231,21 +270,24 @@ export default function background(pi) {
         action = actions.find((a) => a.label === choice)?.value;
       }
       if (action === "model") {
-        const { configure } = await import("./manager.mjs");
+        const { configure } = await import("./manager.ts");
         return configure(rest.join(" "), ctx);
       }
+      if (action === "retry" && !rest.length) return retry(ctx);
       if (action !== "status" || rest.length) {
-        ctx.ui.notify(
-          "Use /background status or /background model [provider/model effort]",
-          "info",
-        );
+        const usage =
+          "Use /background status, /background model [provider/model effort] or /background retry";
+        if (ctx.mode === "print") process.stderr.write(usage + "\n");
+        else ctx.ui.notify(usage, "info");
         return;
       }
       if (ctx.mode !== "tui") {
-        ctx.ui.notify("Use background_list in this mode", "info");
+        // Print mode has no notification surface; write the summary where the user sees it.
+        if (ctx.mode === "print") process.stdout.write(summary() + "\n");
+        else ctx.ui.notify(summary(), "info");
         return;
       }
-      const { inspect } = await import("./inspect.mjs");
+      const { inspect } = await import("./inspect.ts");
       await inspect(ctx, c, pi.events);
     },
   });

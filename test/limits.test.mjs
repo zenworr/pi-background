@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import { delivery } from "../src/notices.mjs";
-import { bounded, sampleValue } from "../src/sample.mjs";
-import { controller } from "../src/controller.mjs";
+import { delivery } from "../src/notices.ts";
+import { bounded, sampleValue } from "../src/sample.ts";
+import { controller } from "../src/controller.ts";
 function hooks() {
   const handlers = new Map(),
     events = { on() {}, emit() {} };

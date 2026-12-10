@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { inspect } from "../src/inspect.mjs";
+import { inspect } from "../src/inspect.ts";
 test("inspection respects width, reuses frames and does not stop work on close", async () => {
   let off = 0,
     stops = 0,

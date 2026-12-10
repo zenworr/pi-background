@@ -53,7 +53,18 @@ export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
     endInput();
     approved = false;
   });
-  function verifyProposal() {
+  // Any compaction (manual, threshold, another extension's, or ours) may finish while results are ready.
+  // Pi only reports idle after it clears its compacting flag, so recheck on the next tick.
+  const afterCompaction = () => {
+    if (ready().length) later(10);
+  };
+  pi.on("session_compact", afterCompaction);
+  pi.on("session_compact_failed", afterCompaction);
+  // A proposal counts as delivered only when a turn started after it was appended, so a provider
+  // request carried it. If the run settles first, another handler vetoed the continuation: the
+  // results stay ready and the idle path delivers their full evidence again. Compaction before that
+  // wake may summarize the undelivered entry, so a repeat is safer than a pointer to it.
+  function verifyProposal(delivered) {
     const pending = proposal;
     if (!pending || pending.verifying) return;
     pending.verifying = true;
@@ -81,7 +92,7 @@ export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
       offTurn = undefined;
       for (const w of items) {
         w.proposed = false;
-        if (found && w.state === "ready") take(w);
+        if (found && delivered && w.state === "ready") take(w);
       }
       changed();
       later();
@@ -231,7 +242,7 @@ export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
         items,
       };
       for (const w of items) w.proposed = true;
-      offTurn = pi.on("turn_start", verifyProposal);
+      offTurn = pi.on("turn_start", () => verifyProposal(true));
       return {
         entries: [...entries, { type: "custom_message", ...m }],
         continue: true,
@@ -322,7 +333,7 @@ export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
   pi.on("agent_settled", () => {
     endInput();
     reminderUsed = false;
-    verifyProposal();
+    verifyProposal(false);
     if (claim?.projected) clearClaim();
     if (ready().length) later();
   });
@@ -331,8 +342,10 @@ export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
     pending: () => !!claim || !!compacting,
     retry: () => {
       held = false;
-      for (const w of ready()) delete w.deliveryError;
+      const pending = ready();
+      for (const w of pending) delete w.deliveryError;
       later();
+      return pending.length;
     },
     reset() {
       proposal = undefined;

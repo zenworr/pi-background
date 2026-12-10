@@ -17,7 +17,7 @@ import {
   getModel,
 } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
-import extension from "../src/index.mjs";
+import extension from "../src/index.ts";
 
 process.env.OPENAI_API_KEY = "fixture-not-a-real-key";
 // Real Pi routing and Code Mode with a scripted provider; no credentials required.

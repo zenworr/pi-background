@@ -67,7 +67,7 @@ const resourceLoader = new DefaultResourceLoader({
   cwd,
   agentDir,
   settingsManager,
-  additionalExtensionPaths: [here("../src/index.mjs")],
+  additionalExtensionPaths: [here("../src/index.ts")],
   extensionFactories: extensions,
   noSkills: true,
   noThemes: true,

@@ -45,12 +45,12 @@ Use `{jobId, intent}` to have the manager evaluate an exit, without model pollin
 
 ### Delivery and cleanup
 
-Ready results join an active run at settlement. Before starting a new idle turn the extension asks Pi to compact using its configured compactor, then delivers the batch. Already compacted or too small means proceed. A cancelled or failed compaction keeps evidence pending for the next run; use `/background-retry` to try idle delivery again. The extension's cache-warming vote is unchanged.
+Ready results join an active run at settlement. Before starting a new idle turn the extension asks Pi to compact using its configured compactor, then delivers the batch. Already compacted or too small means proceed. A cancelled or failed compaction keeps evidence pending for the next run; use `/background retry` (or `/background-retry`) to try idle delivery again. If another extension stops the run before the notice reaches the model, the result stays pending and is delivered on the next idle wake. The extension's cache-warming vote is unchanged.
 
 Before a run settles, a changed set of still-running work can prompt one cleanup step. Cancel only work no longer needed. There is no automatic turn-end cancellation.
 
-- `background_list({})` or `/background status`: inspect this branch. `includeFinished: true` includes recent finished records.
+- `background_list({})` or `/background status`: inspect this branch (in print and RPC modes, `/background status` returns a text summary). `includeFinished: true` includes recent finished records.
 - `background_read({id})`: get the result and outcome. For jobs, pass the previous `cursor` to read new output. Jobs keep the last 16,384 UTF-16 units of combined stdout/stderr; redirect to a file for a full log.
-- `background_cancel({id})`: cancelling a watch stops its wait, **not** its job. Cancelling a job stops its process group and suppresses its pending exit watch.
+- `background_cancel({id})`: cancelling a watch stops its wait, **not** its job. Cancelling a job stops its process group and suppresses its pending exit watch, even after the job has exited.
 
-Jobs and watches have no overall deadline unless you set `timeoutSeconds`. Switching branches, reloading Pi or quitting clears the handles and stops managed work.
+Jobs and watches have no overall deadline unless you set `timeoutSeconds`. Switching branches, reloading Pi, quitting, or disposing an SDK session clears the handles and stops managed work. `/reload` loads changed extension code.

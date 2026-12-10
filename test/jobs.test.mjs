@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import extension from "../src/index.mjs";
+import extension from "../src/index.ts";
 
 async function until(get, matches) {
   const end = Date.now() + 5000;
