@@ -121,10 +121,13 @@ export function controller(pi) {
     return x;
   }
   function prune(kind) {
+    // Keep more finished watches than one batch can hold (64), so a notice that points at background_read
+    // still resolves after the whole batch is delivered. Jobs keep 32: their output is the costly part.
     const done = all()
       .filter((x) => x.kind === kind && !live(x))
       .sort((a, b) => a.endedAt - b.endedAt);
-    for (const x of done.slice(0, Math.max(0, done.length - 32)))
+    const keep = kind === "watch" ? 128 : 32;
+    for (const x of done.slice(0, Math.max(0, done.length - keep)))
       records.delete(x.id);
   }
   function take(w) {
@@ -239,8 +242,43 @@ export function controller(pi) {
       else go();
     });
   }
+  // A blocked watch ends, so hand the creator everything needed to continue: why it stopped, what it was for,
+  // and the manager's last note and probe. The creator can then recreate it, switch to a model-free watch, or ask.
+  function blocked(w, reason) {
+    const m = w.manager;
+    const text = (v) =>
+      v === undefined
+        ? undefined
+        : typeof v === "string"
+          ? v
+          : JSON.stringify(v);
+    // Wake notices carry at most ~2 KiB per item, measured after JSON escaping. Keep this evidence valid JSON
+    // inside that budget, shrinking the least useful fields first (probe, note, intent) and the reason last.
+    const build = (k) =>
+      JSON.stringify({
+        reason: clip(text(reason) ?? "", Math.max(120, Math.floor(500 * k))),
+        intent: w.intent && clip(w.intent, Math.max(80, Math.floor(400 * k))),
+        lastNote:
+          m?.note && k > 0.3 ? clip(m.note, Math.floor(240 * k)) : undefined,
+        lastProbe:
+          m?.probe && k > 0.3
+            ? {
+                tool: clip(m.probe.tool, 64),
+                args: clip(text(m.probe.args) ?? "", Math.floor(160 * k)),
+                filter:
+                  m.probe.filter && clip(m.probe.filter, Math.floor(240 * k)),
+              }
+            : undefined,
+        jobId: w.jobId,
+      });
+    let k = 1,
+      evidence = build(k);
+    while (Buffer.byteLength(JSON.stringify(evidence)) > 1900 && k > 0.05)
+      evidence = build((k *= 0.75));
+    return finish(w, "blocked", evidence);
+  }
   function quiet(w, outcome, evidence) {
-    if (outcome === "blocked") return finish(w, outcome, evidence);
+    if (outcome === "blocked") return blocked(w, evidence);
     warming--;
     w.state = outcome;
     w.outcome = outcome;
@@ -255,7 +293,7 @@ export function controller(pi) {
       signal = w.ctrl.signal;
     // Report the stall even if a nested tool ignores abort. Its physical slot stays occupied until it returns.
     const guard = setTimeout(
-      () => finish(w, "blocked", "Manager evaluation timed out"),
+      () => blocked(w, "Manager evaluation timed out after 180 s"),
       180000,
     ).unref();
     try {
@@ -289,14 +327,15 @@ export function controller(pi) {
       if (d.tool) {
         w.params = { args: d.args, filter: d.filter };
         w.probe = d.tool;
-      }
+        m.probe = { tool: d.tool, args: d.args, filter: d.filter };
+      } else m.probe = undefined;
       queue(w, (d.afterSeconds ?? w.interval) * 1000);
-    } catch {
+    } catch (e) {
       if (!signal.aborted)
         quiet(
           w,
           "blocked",
-          "Manager evaluation failed; inspect configuration, provider and tool availability",
+          `Manager evaluation failed: ${String(e?.message || e).slice(0, 500)}`,
         );
     } finally {
       clearTimeout(guard);
@@ -346,7 +385,11 @@ export function controller(pi) {
     } catch (e) {
       if (!signal.aborted)
         w.manager
-          ? quiet(w, "blocked", "Probe failed")
+          ? quiet(
+              w,
+              "blocked",
+              `Probe failed: ${String(e?.message).slice(0, 256)}`,
+            )
           : finish(w, "check_error", String(e.message).slice(0, 256));
     }
   }

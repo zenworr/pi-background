@@ -34,12 +34,15 @@ export default function (pi: any) {
         role: "assistant", api: model.api, provider: model.provider, model: model.id, usage: zero, timestamp: Date.now(),
         content: reply.code
           ? [{ type: "toolCall", id: "c" + Date.now() + Math.random(), name: "codemode", arguments: { code: reply.code } }]
-          : [{ type: "text", text: typeof reply.text === "string" ? reply.text : JSON.stringify(reply.text) }],
-        stopReason: reply.code ? "toolUse" : "stop",
+          : reply.error ? [] : [{ type: "text", text: typeof reply.text === "string" ? reply.text : JSON.stringify(reply.text) }],
+        stopReason: reply.code ? "toolUse" : reply.error ? "error" : "stop",
+        // A provider failure (quota, auth, outage) as Pi reports it: stopReason "error" plus a message.
+        ...(reply.error ? { errorMessage: reply.error } : {}),
       };
       queueMicrotask(() => {
         s.push({ type: "start", partial: msg });
-        s.push({ type: "done", reason: msg.stopReason, message: msg });
+        if (reply.error) s.push({ type: "error", reason: "error", error: msg });
+        else s.push({ type: "done", reason: msg.stopReason, message: msg });
         s.end();
       });
       return s;

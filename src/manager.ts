@@ -11,10 +11,15 @@ import { clip } from "./notices.ts";
 
 // Only the user-facing command persists a selection. No fallback to the creator's model.
 const filename = () => join(getAgentDir(), "background-manager.json");
+// Only the user can choose a manager (and pay for it); the agent can still wait without one.
+const NO_MANAGER =
+  "Ask the user to choose one with /background model if they want managed watches. Without a manager, watch a job exit with {jobId} alone, or poll a result reader with {tool, args, filter}.";
 export function resolveSelection(registry, { provider, model, effort }) {
   const selected = registry.find(provider, model);
   if (!selected || !getSupportedThinkingLevels(selected).includes(effort))
-    throw Error("Manager model or effort unavailable; use /background model");
+    throw Error(
+      `unavailable: the selected background manager (${provider}/${model} ${effort}) is not available. ${NO_MANAGER}`,
+    );
   return { model: selected, effort };
 }
 export async function selection(c) {
@@ -23,7 +28,7 @@ export async function selection(c) {
     value = JSON.parse(await readFile(filename(), "utf8"));
   } catch {
     throw Error(
-      "Configure the manager first with /background model provider/model effort",
+      `unavailable: no background manager model is selected. ${NO_MANAGER}`,
     );
   }
   return resolveSelection(c.modelRegistry, value);
@@ -159,8 +164,12 @@ export async function evaluate({
       .result();
     if (reply.usage) usage?.(reply);
     signal.throwIfAborted();
-    if (reply.stopReason === "error" || reply.stopReason === "aborted")
-      throw Error("Manager request failed");
+    if (reply.stopReason === "aborted") throw Error("Manager request aborted");
+    // Keep the provider's own words (quota, auth, outage): the creator needs them to decide what to do.
+    if (reply.stopReason === "error")
+      throw Error(
+        `Manager model ${selected.model.provider}/${selected.model.id} failed: ${String(reply.errorMessage || "provider error").slice(0, 400)}`,
+      );
     const raw = reply.content
       .filter((b) => b.type === "text")
       .map((b) => b.text)
@@ -281,7 +290,12 @@ export async function evaluate({
       return d;
     } catch (error) {
       signal.throwIfAborted();
-      if (++repairs > 1) throw error;
+      if (++repairs > 1)
+        throw Error(
+          raw
+            ? `Manager returned an invalid decision twice: ${String(error?.message || error).slice(0, 200)}`
+            : "Manager returned an empty reply twice",
+        );
       messages.push(
         { ...reply, content: [{ type: "text", text: raw }] },
         {

@@ -152,12 +152,46 @@ export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
         ws
           .map((w) => {
             const budget = Math.min(2048, Math.floor(16384 / ws.length));
-            let evidence = clean(clip(w.evidence ?? "", budget));
-            while (Buffer.byteLength(JSON.stringify(evidence)) > budget)
-              evidence = clip(
-                evidence,
-                Math.max(32, Math.floor(Buffer.byteLength(evidence) * 0.75)),
-              );
+            let evidence = clean(w.evidence ?? "");
+            // In a large batch an item can get less than its full evidence. Never hand the agent a cut-off
+            // JSON document: send a valid summary and point at background_read, which returns everything.
+            if (Buffer.byteLength(JSON.stringify(evidence)) > budget) {
+              const pointer = `Evidence shortened in this batch; background_read({id: "${w.id}"}) returns all of it while the record is retained.`;
+              const fits = (v) =>
+                Buffer.byteLength(JSON.stringify(v)) <= budget;
+              let parsed;
+              try {
+                parsed = JSON.parse(w.evidence ?? "");
+              } catch {}
+              const keep = { note: pointer };
+              if (
+                parsed &&
+                typeof parsed === "object" &&
+                !Array.isArray(parsed)
+              )
+                for (const k of [
+                  "reason",
+                  "jobId",
+                  "exitCode",
+                  "signal",
+                  "outputIncomplete",
+                ])
+                  if (parsed[k] !== undefined) keep[k] = parsed[k];
+              // A preview keeps the matched value visible. As a JSON string field it stays valid however it is cut.
+              let n = budget;
+              let candidate;
+              do {
+                n = Math.floor(n * 0.75);
+                candidate = clean(
+                  JSON.stringify({
+                    ...keep,
+                    preview: clip(w.evidence ?? "", n),
+                  }),
+                );
+              } while (!fits(candidate) && n > 48);
+              if (!fits(candidate)) candidate = clean(JSON.stringify(keep));
+              evidence = fits(candidate) ? candidate : pointer;
+            }
             return JSON.stringify({
               id: w.id,
               source: clean(clip(w.source, 96)),
