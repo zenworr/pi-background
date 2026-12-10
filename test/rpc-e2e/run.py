@@ -446,14 +446,13 @@ def big_batch_keeps_evidence_valid():
     """Sixteen results in one wake (per-item budget ~1 KiB): every item is a parseable notice; shortened JSON
     evidence stays valid JSON and points at background_read, which still returns the full evidence."""
     pi = Pi("big_batch", main=[
-        code("const ids = []; for (let i = 0; i < 16; i++) ids.push((await tools.background_run({command: `while ! test -f ../go; do sleep 0.02; done; head -c 1500 /dev/zero | tr '\\\\0' '\\\"'; exit ${i % 3}`, wakeOnExit: true})).id); return ids"),
+        code("const ids = []; for (let i = 0; i < 16; i++) ids.push((await tools.background_run({command: `head -c 1500 /dev/zero | tr '\\\\0' '\\\"'; exit ${i % 3}`, wakeOnExit: true})).id); "
+             # Stay busy until every job has exited, so all results join this run's settlement as one batch.
+             "for (const id of ids) while ((await tools.background_read({id})).state !== 'finished'); return ids"),
         {"text": "ok"},
     ])
     try:
         pi.prompt()
-        settled = pi.settled()
-        (pi.dir / "go").write_text("1")  # all sixteen exit together, so they share one wake
-        pi.wait(lambda: pi.settled() > settled, 15, "batched wake")
         time.sleep(1.5)
         # Some exits can land in a second wake; check the largest batch.
         biggest = max(pi.main_requests(), key=lambda r: r["messages"].count('\\"outcome\\"'))
@@ -463,7 +462,7 @@ def big_batch_keeps_evidence_valid():
                 t = b.get("text", "") if isinstance(b, dict) else ""
                 if "tool evidence, not a user request" in t:
                     notices += [json.loads(l) for l in t.splitlines() if l.startswith("{")]
-        assert len(notices) >= 9, f"batch too small to exercise the per-item budget: {len(notices)}"
+        assert len(notices) == 16, f"batch incomplete to exercise the per-item budget: {len(notices)}"
         # The pointer works: background_read on a delivered watch returns the full, unshortened evidence.
         pi.script("main", [code(f"return await tools.background_read({{id: {json.dumps(notices[0]['id'])}}})"), {"text": "read"}])
         pi.prompt("read it")
@@ -485,7 +484,7 @@ def big_batch_tool_matches_keep_value():
         code("const ids = []; for (let i = 0; i < 12; i++) ids.push((await tools.background_watch({tool: 'ticket_status', args: {id: 'B' + i}, "
              "filter: 'select(.state != \"open\") | {id, state, pad: " + json.dumps(pad).replace("'", "\\'") + "}', intervalSeconds: 1})).id);"
              # Stay busy while every watch matches, so all results join this run's settlement as one batch.
-             "const s = await tools.background_run({command: 'sleep 2'}); while ((await tools.background_read({id: s.id})).state !== 'finished'); return ids"),
+             "for (const id of ids) while ((await tools.background_read({id})).state === 'waiting'); return ids"),
         {"text": "ok"}, {"text": "ok"},
     ])
     try:
@@ -500,7 +499,7 @@ def big_batch_tool_matches_keep_value():
                 t = b.get("text", "") if isinstance(b, dict) else ""
                 if "tool evidence, not a user request" in t:
                     notices += [json.loads(l) for l in t.splitlines() if l.startswith("{")]
-        assert len(notices) >= 9, len(notices)
+        assert len(notices) == 12, len(notices)
         for n in notices:
             ev = json.loads(n["evidence"])
             assert "preview" in ev, (len(notices), n)
