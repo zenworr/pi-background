@@ -28,7 +28,7 @@ export default function (pi: any) {
       const s = createAssistantMessageEventStream();
       const kind = model.id;
       const text = JSON.stringify(context.messages);
-      appendFileSync(`${dir}/${kind}.log`, JSON.stringify({ t: Date.now(), reasoning: options?.reasoning ?? null, messages: text }) + "\n");
+      appendFileSync(`${dir}/${kind}.log`, JSON.stringify({ t: Date.now(), reasoning: options?.reasoning ?? null, messages: text, system: context.systemPrompt ?? null, tools: (context.tools ?? []).map((t: any) => t.name) }) + "\n");
       const reply = next(kind);
       const msg: any = {
         role: "assistant", api: model.api, provider: model.provider, model: model.id, usage: zero, timestamp: Date.now(),

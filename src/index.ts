@@ -56,13 +56,21 @@ function display(text) {
 }
 export default function background(pi) {
   const c = controller(pi);
-  function register(name, title, description, parameters, fn, extras = {}) {
+  function register(
+    name,
+    title,
+    snippet,
+    description,
+    parameters,
+    fn,
+    extras = {},
+  ) {
     pi.registerTool({
       name,
       namespace,
       label: title,
       description,
-      promptSnippet: title,
+      promptSnippet: snippet,
       outputSchema: outputs[name],
       renderResult(result, options, theme, context) {
         const component = context.lastComponent ?? new Text("", 0, 0),
@@ -102,6 +110,7 @@ export default function background(pi) {
   register(
     "background_run",
     "Start a background Bash job",
+    "Run Bash without blocking this turn; optionally wake on exit",
     "Run once in the session directory. Optional wakeOnExit creates an event-driven completion watch. No stdin or terminal.",
     object({
       command: str,
@@ -112,13 +121,14 @@ export default function background(pi) {
     c.start,
     {
       promptGuidelines: [
-        "Use background_run with wakeOnExit for a finite job whose result should resume this session. Omit it to run silently. Use ordinary Bash when you need the result immediately.",
+        "Use background_run with wakeOnExit for a finite job whose result should resume this session; omit wakeOnExit to run silently. Use ordinary Bash when you need the result now.",
       ],
     },
   );
   register(
     "background_watch",
     "Wake on a job exit or a matching tool result",
+    "Wake this session when a job exits, a checked result matches, or a manager judges it needed",
     "Watch a fact with tool, args and jq filter (false matches; null waits), or delegate judgment with intent. A managed watch investigates and selects its own model-free rearm condition. jobId starts either kind on exit. Polls never overlap; default interval 60 s.",
     object({
       jobId: opt(str),
@@ -157,13 +167,16 @@ export default function background(pi) {
             ? [p.tool]
             : [],
       promptGuidelines: [
-        "Use background_watch on a repeatable result reader, not the action that starts work. Monitor open-ended waits only when explicitly requested.",
+        "Use background_watch by default for waits expected to end soon and predictably; watch open-ended waits (reviews, other people) only when the user asks. Watch a repeatable result reader, not the action that starts work.",
+        "Use background_watch intent when judging the result needs a model; a manager model the user picked with /background model checks it and wakes you only if needed. If no manager is set, ask the user or use {jobId} or {tool, args, filter}.",
+        "A background_watch wake with outcome blocked means the watch stopped; its evidence gives the reason (such as a manager quota or auth error) and intent. Once the cause is fixed, recreate it; otherwise use a model-free watch or tell the user. If a wake says evidence was shortened, background_read that id.",
       ],
     },
   );
   register(
     "background_list",
     "List background activities",
+    "List this branch's background jobs and watches",
     "List this branch’s jobs and watches. Finished records are opt-in.",
     object({ kind: opt(kind), includeFinished: opt(T.Boolean()) }),
     c.list,
@@ -172,6 +185,7 @@ export default function background(pi) {
   register(
     "background_read",
     "Read a background result",
+    "Read job output or full watch evidence",
     "Read job output and exit state or selected watch evidence. Pass the last job cursor for new output; dropped counts unavailable UTF-16 units.",
     object({
       id: str,
@@ -183,6 +197,7 @@ export default function background(pi) {
   register(
     "background_cancel",
     "Stop a job or cancel an unsent wake",
+    "Stop a job or a watch that is no longer needed",
     "A watch ID stops waiting, not the job. A job ID stops its process group and suppresses its unsent exit wake.",
     object({ id: str }),
     c.cancel,

@@ -514,6 +514,32 @@ def big_batch_tool_matches_keep_value():
 
 
 @scenario
+def agent_prompt_describes_every_feature():
+    """What the model is actually told: a snippet for every tool, and guidance for intent, missing manager,
+    blocked wakes, shortened evidence, and the short-wait default. Guards against features shipping undescribed."""
+    pi = Pi("prompt", main=[{"text": "ok"}])
+    try:
+        pi.prompt()
+        req = pi.main_requests()[0]
+        system = req["system"] or ""
+        for msg in json.loads(req["messages"]):
+            if msg.get("role") == "system":  # Pi normalizes the prompt into a sectioned system message
+                system += "\n" + (msg.get("content") or "") + "\n" + "\n".join((msg.get("sections") or {}).values())
+        lines = [l.strip() for l in system.splitlines()]
+        for tool in ["background_run", "background_watch", "background_list", "background_read", "background_cancel"]:
+            assert any(l.startswith(f"- {tool}:") and len(l) > len(tool) + 12 for l in lines), f"no snippet for {tool}"
+        rules = [l for l in lines if l.startswith("- Use background_") or l.startswith("- A background_")]
+        assert all(re.search(r"background_[a-z]+", l) for l in rules)
+        text = " ".join(rules)
+        for needed in ["wakeOnExit", "intent", "/background model", "{jobId}", "{tool, args, filter}", "blocked",
+                       "shortened", "background_read", "only when the user asks", "not the action that starts work"]:
+            assert needed in text, f"prompt guidance does not mention {needed!r}: {text}"
+        assert sum(len(l) for l in rules) < 1100, f"guidance too long: {sum(len(l) for l in rules)} chars"
+    finally:
+        pi.close()
+
+
+@scenario
 def managed_job_with_failing_manager():
     """{jobId, intent}: when the job exits and the manager fails, the creator still gets the job id and reason."""
     pi = Pi("job_quota", manager_cfg={"provider": "script", "model": "manager", "effort": "low"}, main=[
