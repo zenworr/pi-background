@@ -11,7 +11,7 @@ const filename = () => join(getAgentDir(), "background-manager.json");
 export function resolveSelection(registry, { provider, model, effort }) {
   const selected = registry.find(provider, model);
   if (!selected || !getSupportedThinkingLevels(selected).includes(effort))
-    throw Error("Manager model or effort unavailable; use /background-manager");
+    throw Error("Manager model or effort unavailable; use /background model");
   return { model: selected, effort };
 }
 export async function selection(c) {
@@ -20,7 +20,7 @@ export async function selection(c) {
     value = JSON.parse(await readFile(filename(), "utf8"));
   } catch {
     throw Error(
-      "Configure the manager first with /background-manager provider/model effort",
+      "Configure the manager first with /background model provider/model effort",
     );
   }
   return resolveSelection(c.modelRegistry, value);
@@ -47,7 +47,7 @@ export async function configure(args, c) {
   }
   const split = route?.indexOf("/") ?? -1;
   if (split < 1 || !effort || extra)
-    throw Error("Usage: /background-manager provider/model effort");
+    throw Error("Usage: /background model provider/model effort");
   const value = {
     provider: route.slice(0, split),
     model: route.slice(split + 1),

@@ -30,7 +30,7 @@ Use a result reader, not the action that starts work. The first check runs promp
 
 ### Delegate a judgment
 
-First select a manager model **and** effort with `/background-manager` in the TUI or `/background-manager provider/model effort`. No default or fallback model is used. The selection is user-local in `background-manager.json` in Pi's agent directory. Deterministic watches and jobs do not require it.
+First select a manager model **and** effort with **Model** in the `/background` menu, `/background model`, or `/background model provider/model effort`. No default or fallback model is used. The selection is user-local in `background-manager.json` in Pi's agent directory. Deterministic watches and jobs do not require it.
 
 ```js
 return await tools.background_watch({
@@ -49,7 +49,7 @@ Ready results join an active run at settlement. Before starting a new idle turn 
 
 Before a run settles, a changed set of still-running work can prompt one cleanup step. Cancel only work no longer needed. There is no automatic turn-end cancellation.
 
-- `background_list({})` or `/background`: inspect this branch. `includeFinished: true` includes recent finished records.
+- `background_list({})` or `/background status`: inspect this branch. `includeFinished: true` includes recent finished records.
 - `background_read({id})`: get the result and outcome. For jobs, pass the previous `cursor` to read new output. Jobs keep the last 16,384 UTF-16 units of combined stdout/stderr; redirect to a file for a full log.
 - `background_cancel({id})`: cancelling a watch stops its wait, **not** its job. Cancelling a job stops its process group and suppresses its pending exit watch.
 

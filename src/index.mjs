@@ -212,16 +212,35 @@ export default function background(pi) {
       "Retry pending background delivery after compaction was declined or failed",
     handler: async () => c.retry(),
   });
-  pi.registerCommand("background-manager", {
-    description: "Select the background manager model and thinking effort",
-    handler: async (args, ctx) => {
-      const { configure } = await import("./manager.mjs");
-      await configure(args, ctx);
-    },
-  });
+  const actions = [
+    { value: "status", label: "Status — inspect jobs and watches" },
+    { value: "model", label: "Model — configure manager model and effort" },
+  ];
   pi.registerCommand("background", {
-    description: "Inspect jobs and watches for this branch",
-    handler: async (_, ctx) => {
+    description: "Background status and manager settings",
+    getArgumentCompletions: (prefix) =>
+      actions.filter((a) => a.value.startsWith(prefix)),
+    handler: async (args, ctx) => {
+      let [action, ...rest] = args.trim().split(/\s+/);
+      if (!action && ctx.mode === "tui") {
+        const choice = await ctx.ui.select(
+          "Background",
+          actions.map((a) => a.label),
+        );
+        if (!choice) return;
+        action = actions.find((a) => a.label === choice)?.value;
+      }
+      if (action === "model") {
+        const { configure } = await import("./manager.mjs");
+        return configure(rest.join(" "), ctx);
+      }
+      if (action !== "status" || rest.length) {
+        ctx.ui.notify(
+          "Use /background status or /background model [provider/model effort]",
+          "info",
+        );
+        return;
+      }
       if (ctx.mode !== "tui") {
         ctx.ui.notify("Use background_list in this mode", "info");
         return;
