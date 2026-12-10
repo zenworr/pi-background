@@ -50,7 +50,7 @@ Ready results join an active run at settlement. Before starting a new idle turn 
 Before a run settles, a changed set of still-running work can prompt one cleanup step. Cancel only work no longer needed. There is no automatic turn-end cancellation.
 
 - `background_list({})` or `/background status`: inspect this branch (in print and RPC modes, `/background status` returns a text summary). `includeFinished: true` includes recent finished records.
-- `background_read({id})`: get the result and outcome. A wake carries at most about 2 KiB of evidence per item; if a large batch had to shorten an item, the notice says so and `background_read` returns all of it. For jobs, pass the previous `cursor` to read new output. Jobs keep the last 16,384 UTF-16 units of combined stdout/stderr; redirect to a file for a full log.
+- `background_read({id})`: get the result and outcome. A wake carries at most about 2 KiB of evidence per item; if an item was shortened, the notice says so and `background_read` returns the stored evidence (up to 8 KiB). For jobs, pass the previous `cursor` to read new output. Jobs keep the last 16,384 UTF-16 units of combined stdout/stderr; redirect to a file for a full log.
 - `background_cancel({id})`: cancelling a watch stops its wait, **not** its job. Cancelling a job stops its process group and suppresses its pending exit watch, even after the job has exited.
 
 Jobs and watches have no overall deadline unless you set `timeoutSeconds`. Switching branches, reloading Pi, quitting, or disposing an SDK session clears the handles and stops managed work. `/reload` loads changed extension code.

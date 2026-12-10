@@ -121,7 +121,7 @@ export default function background(pi) {
     c.start,
     {
       promptGuidelines: [
-        "Use background_run with wakeOnExit for a finite job whose result should resume this session; omit wakeOnExit to run silently. Use ordinary Bash when you need the result now.",
+        "Use background_run with wakeOnExit for a finite job whose result should resume this session; omit it for no exit wake. For a managed exit check, omit wakeOnExit and use background_watch {jobId, intent}. Use ordinary Bash when you need the result now.",
       ],
     },
   );
@@ -129,16 +129,30 @@ export default function background(pi) {
     "background_watch",
     "Wake on a job exit or a matching tool result",
     "Wake this session when a job exits, a checked result matches, or a manager judges it needed",
-    "Watch a fact with tool, args and jq filter (false matches; null waits), or delegate judgment with intent. A managed watch investigates and selects its own model-free rearm condition. jobId starts either kind on exit. Polls never overlap; default interval 60 s.",
+    "Watch a fact with tool, args and jq filter (false matches; null waits), or delegate judgment with intent. A managed watch investigates and selects its own model-free rearm condition. jobId delays checking until the job exits. Polls never overlap; default interval 60 s.",
     object({
       jobId: opt(str),
-      intent: opt(T.String({ minLength: 1, maxLength: 4096 })),
+      intent: opt(
+        T.String({
+          minLength: 1,
+          maxLength: 4096,
+          description:
+            "Self-contained goal: name the resource and when to wake you. The manager does not see this conversation.",
+        }),
+      ),
       tool: opt(str),
       args: opt(T.Object({}, { additionalProperties: true })),
       filter: opt(str),
       label,
       intervalSeconds: sec,
-      timeoutSeconds: sec,
+      timeoutSeconds: opt(
+        T.Integer({
+          minimum: 1,
+          maximum: 604800,
+          description:
+            "Watch deadline from registration; does not stop the job.",
+        }),
+      ),
     }),
     (p, ctx, s) => {
       if (p.intent !== undefined) {
@@ -185,7 +199,7 @@ export default function background(pi) {
   register(
     "background_read",
     "Read a background result",
-    "Read job output or full watch evidence",
+    "Read job output or stored watch evidence",
     "Read job output and exit state or selected watch evidence. Pass the last job cursor for new output; dropped counts unavailable UTF-16 units.",
     object({
       id: str,

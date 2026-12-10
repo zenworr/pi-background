@@ -156,7 +156,7 @@ export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
             // In a large batch an item can get less than its full evidence. Never hand the agent a cut-off
             // JSON document: send a valid summary and point at background_read, which returns everything.
             if (Buffer.byteLength(JSON.stringify(evidence)) > budget) {
-              const pointer = `Evidence shortened in this batch; background_read({id: "${w.id}"}) returns all of it while the record is retained.`;
+              const pointer = `Preview shortened; background_read({id: "${w.id}"}) returns the stored evidence.`;
               const fits = (v) =>
                 Buffer.byteLength(JSON.stringify(v)) <= budget;
               let parsed;

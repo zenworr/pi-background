@@ -132,7 +132,8 @@ export function controller(pi) {
   }
   function take(w) {
     if (w.jobId && records.has(w.jobId))
-      records.get(w.jobId).wasSubmitted = true;
+      // Remember only delivered answers; a watch that gave up leaves the job open to a new watch.
+      records.get(w.jobId).answered ||= !w.unanswered;
     w.state = "submitted";
     w.endedAt = Date.now();
     prune("watch");
@@ -185,9 +186,13 @@ export function controller(pi) {
   function link(j, p, managed) {
     if (j.link) {
       const w = records.get(j.link);
-      if (!w && j.wasSubmitted)
+      if (!w && j.answered)
         fail("unknown_handle: previous completion watch expired");
-      if (w && w.state !== "cancelled") {
+      // A watch that gave up without the job's answer (blocked, watch deadline) can be replaced once its wake
+      // was delivered; that is the recovery the blocked wake suggests. A job's own timeout is its answer. Other
+      // watches are reused, which keeps retries idempotent and keeps cancel(job) reaching the live link.
+      const replaceable = w?.unanswered && w.state === "submitted";
+      if (w && w.state !== "cancelled" && !replaceable) {
         if ((w.intent ?? "") !== (p.intent ?? ""))
           fail("conflict: job already has a different completion watch");
         return w;
@@ -205,13 +210,11 @@ export function controller(pi) {
   }
   function deadline(w, s) {
     if (s)
-      w.deadline = setTimeout(
-        () =>
-          w.manager
-            ? quiet(w, "blocked", "Watch deadline reached")
-            : finish(w, "timeout"),
-        s * 1000,
-      ).unref();
+      w.deadline = setTimeout(() => {
+        if (w.state === "waiting") w.unanswered = true;
+        if (w.manager) quiet(w, "blocked", "Watch deadline reached");
+        else finish(w, "timeout");
+      }, s * 1000).unref();
   }
   function drain() {
     while (samples < 4 && scheduledChecks.length) {
@@ -245,6 +248,7 @@ export function controller(pi) {
   // A blocked watch ends, so hand the creator everything needed to continue: why it stopped, what it was for,
   // and the manager's last note and probe. The creator can then recreate it, switch to a model-free watch, or ask.
   function blocked(w, reason) {
+    w.unanswered = true;
     const m = w.manager;
     const text = (v) =>
       v === undefined

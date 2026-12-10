@@ -558,6 +558,111 @@ def managed_job_with_failing_manager():
 
 
 @scenario
+def blocked_job_watch_can_be_recreated():
+    """Following the blocked wake's advice works: after a manager failure, {jobId, intent} on the same job creates a
+    fresh watch and calls the manager again (not the old blocked record); {jobId} alone is accepted too."""
+    pi = Pi("recreate", manager_cfg={"provider": "script", "model": "manager", "effort": "low"}, main=[
+        code("const j = await tools.background_run({command: 'printf build-output; exit 3'});"
+             "const w = await tools.background_watch({jobId: j.id, intent: 'wake me only for a real test failure'}); return {job: j.id, watch: w.id}"),
+        {"text": "ok"}, {"text": "ok"}, {"text": "saw it"},
+    ], manager=[{"error": "429 rate_limit_error: quota exhausted"}])
+    try:
+        pi.prompt()
+        pi.wait(lambda: _blocked_evidence(pi) is not None, 10, "blocked wake")
+        first = json.loads(re.search(r'\{\\"job\\":.*?\}', pi.tool_results()[0]).group(0).replace('\\"', '"'))
+        pi.script("manager", [{"text": {"action": "wake", "note": "exit 3 is a real failure"}}])
+        pi.script("main", [code(f"const a = await tools.background_watch({{jobId: {json.dumps(first['job'])}, intent: 'wake me only for a real test failure'}});"
+                                 f"return a.id"), {"text": "ok"}, {"text": "ok"}, {"text": "saw it"}])
+        pi.prompt("retry")
+        second = re.findall(r'watch_[0-9a-f-]{36}', pi.tool_results()[-1])
+        assert second and first["watch"] not in second, f"returned the old blocked watch: {second}"
+        pi.wait(lambda: len(pi.manager_requests()) == 2, 10, "fresh manager call")
+        pi.wait(lambda: any("exit 3 is a real failure" in r["messages"] for r in pi.main_requests()), 10, "escalated wake")
+    finally:
+        pi.close()
+
+
+@scenario
+def job_timeout_is_not_replaceable():
+    """A job killed by its own timeout has its answer: attaching {jobId} again returns the same delivered watch
+    and causes no extra wake (one exit, one notice)."""
+    pi = Pi("job_timeout", main=[
+        code("const j = await tools.background_run({command: 'sleep 30', wakeOnExit: true, timeoutSeconds: 1}); return j"),
+        {"text": "ok"}, {"text": "ok"}, {"text": "saw it"},
+    ])
+    try:
+        pi.prompt()
+        pi.wait(lambda: any("timeout" in r["messages"] and "tool evidence" in r["messages"] for r in pi.main_requests()), 10, "timeout wake")
+        time.sleep(1)
+        job = re.search(r'job_[0-9a-f-]{36}', pi.tool_results()[0]).group(0)
+        watch = re.search(r'watch_[0-9a-f-]{36}', pi.tool_results()[0]).group(0)
+        pi.script("main", [code(f"const a = await tools.background_watch({{jobId: {json.dumps(job)}}}); const b = await tools.background_watch({{jobId: {json.dumps(job)}}}); return [a.id, b.id]"),
+                           {"text": "ok"}, {"text": "ok"}, {"text": "ok"}])
+        pi.prompt("again")
+        time.sleep(1.5)
+        ids = set(re.findall(r'watch_[0-9a-f-]{36}', pi.tool_results()[-1]))
+        assert ids == {watch}, f"timeout watch was replaced: {ids} vs {watch}"
+        wakes = sum(1 for r in pi.main_requests() if r["messages"].count("tool evidence, not a user request") > 0)
+        notices = max(r["messages"].count("tool evidence, not a user request") for r in pi.main_requests())
+        assert notices == 1, f"{notices} notices for one exit"
+    finally:
+        pi.close()
+
+
+@scenario
+def ready_blocked_watch_is_not_replaced_and_cancel_reaches_it():
+    """While a blocked wake is still unsent, {jobId} reuses it (no orphaned second link), so cancelling the job
+    suppresses that notice."""
+    pi = Pi("ready_blocked", manager_cfg={"provider": "script", "model": "manager", "effort": "low"}, main=[
+        code("const j = await tools.background_run({command: 'exit 3'});"
+             "const w = await tools.background_watch({jobId: j.id, intent: 'wake me for failures'});"
+             "while ((await tools.background_read({id: w.id})).state !== 'ready');"
+             "const again = await tools.background_watch({jobId: j.id, intent: 'wake me for failures'});"
+             "const c = await tools.background_cancel({id: j.id});"
+             "return {same: again.id === w.id, changed: c.changed, state: (await tools.background_read({id: w.id})).noticeState}"),
+        {"text": "ok"}, {"text": "ok"},
+    ], manager=[{"error": "429 rate_limit_error: quota exhausted"}])
+    try:
+        pi.prompt()
+        time.sleep(1.5)
+        r = pi.tool_results()[0]
+        assert '\\"same\\":true' in r and '\\"changed\\":true' in r and 'cancelled' in r, r[-400:]
+        assert not any("quota exhausted" in q["messages"] and "tool evidence" in q["messages"] for q in pi.main_requests()), "cancelled notice delivered"
+    finally:
+        pi.close()
+
+
+@scenario
+def pruned_links_keep_the_right_guard():
+    """After the delivered watch record is pruned: a job whose watch only gave up (blocked) can be watched again,
+    while a job whose answer was delivered still refuses a second exit wake."""
+    churn = ("for (let i = 0; i < 130; i++) { const w = await tools.background_watch({tool: 'ticket_status', args: {id: 'X'}, "
+             "filter: 'select(false)'}); await tools.background_cancel({id: w.id}); }")
+    pi = Pi("pruned", manager_cfg={"provider": "script", "model": "manager", "effort": "low"}, main=[
+        code("const a = await tools.background_run({command: 'exit 0', wakeOnExit: true});"
+             "const b = await tools.background_run({command: 'exit 3'});"
+             "await tools.background_watch({jobId: b.id, intent: 'wake me for failures'}); return {a: a.id, b: b.id}"),
+        {"text": "ok"}, {"text": "ok"}, {"text": "ok"}, {"text": "ok"},
+    ], manager=[{"error": "429 rate_limit_error: quota exhausted"}])
+    try:
+        pi.prompt()
+        pi.wait(lambda: _blocked_evidence(pi) is not None, 10, "blocked wake")
+        time.sleep(1)
+        ids = json.loads(re.search(r'\{\\"a\\":.*?\}', pi.tool_results()[0]).group(0).replace('\\"', '"'))
+        pi.script("manager", [{"text": {"action": "wake", "note": "exit 3 is a real failure"}}])
+        pi.script("main", [code(churn +
+            f"let answered; try {{ await tools.background_watch({{jobId: {json.dumps(ids['a'])}}}); answered = 'allowed' }} catch (e) {{ answered = String(e.message) }}"
+            f"const retry = await tools.background_watch({{jobId: {json.dumps(ids['b'])}, intent: 'wake me for failures'}});"
+            "return {answered, retry: retry.id}"), {"text": "ok"}, {"text": "ok"}, {"text": "ok"}])
+        pi.prompt("retry")
+        r = pi.tool_results()[-1]
+        assert "previous completion watch expired" in r, r[-400:]
+        pi.wait(lambda: any("exit 3 is a real failure" in q["messages"] for q in pi.main_requests()), 10, "retried wake")
+    finally:
+        pi.close()
+
+
+@scenario
 def managed_quiet_finish_and_blocked():
     """Manager finish is quiet (no wake); a blocked decision wakes the creator with the reason."""
     pi = Pi("managed_finish", manager_cfg={"provider": "script", "model": "manager", "effort": "low"}, main=[
