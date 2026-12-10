@@ -27,7 +27,9 @@ test("background menu and direct commands share status and model actions", async
         prompts.push(title);
         if (title === "Background") return items[choice];
       },
-      custom: () => inspected++,
+      custom: () => {
+        inspected++;
+      },
       notify: assert.fail,
     },
   };
@@ -40,13 +42,10 @@ test("background menu and direct commands share status and model actions", async
   choice = 1;
   await cmd.handler("", ctx);
   await cmd.handler("model", ctx);
-  assert.deepEqual(prompts, [
-    "Background",
-    "Background",
-    "Background",
-    "Background manager model",
-    "Background manager model",
-  ]);
+  assert.equal(inspected, 4); // both model entry points opened a TUI picker
+  assert.deepEqual(prompts, ["Background", "Background", "Background"]);
+  await cmd.handler("model", { ...ctx, mode: "rpc" });
+  assert.equal(prompts.at(-1), "Background manager model");
   await assert.rejects(
     cmd.handler("model invalid", ctx),
     /Usage: \/background model/,

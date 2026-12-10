@@ -1,4 +1,7 @@
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+  getAgentDir,
+  ModelSelectorComponent,
+} from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { readFile, mkdir, writeFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -28,13 +31,37 @@ export async function selection(c) {
 export async function configure(args, c) {
   let [route, effort, extra] = args.trim().split(/\s+/);
   if (!route && c.hasUI) {
-    route = await c.ui.select(
-      "Background manager model",
-      c.modelRegistry
-        .getAvailable()
-        .map((m) => `${m.provider}/${m.id}`)
-        .sort(),
-    );
+    if (c.mode === "tui") {
+      const registry = c.modelRegistry;
+      const current = await selection(c).catch(() => undefined);
+      // Pi exposes the registry, not the session's ModelRuntime. Adapt its public
+      // catalog methods so the native /model picker handles search and navigation.
+      const catalog = {
+        getAvailableSnapshot: () => registry.getAvailable(),
+        getModel: (provider, id) => registry.find(provider, id),
+        getError: () => registry.getError(),
+        refresh: (options) => registry.refresh(options),
+      };
+      route = await c.ui.custom(
+        (tui, _theme, _keys, done) =>
+          new ModelSelectorComponent(
+            tui,
+            current?.model,
+            catalog,
+            [],
+            (model) => done(`${model.provider}/${model.id}`),
+            () => done(undefined),
+          ),
+      );
+    } else {
+      route = await c.ui.select(
+        "Background manager model",
+        c.modelRegistry
+          .getAvailable()
+          .map((m) => `${m.provider}/${m.id}`)
+          .sort(),
+      );
+    }
     if (!route) return;
     const slash = route.indexOf("/");
     effort = await c.ui.select(

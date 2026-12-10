@@ -30,7 +30,7 @@ Use a result reader, not the action that starts work. The first check runs promp
 
 ### Delegate a judgment
 
-First select a manager model **and** effort with **Model** in the `/background` menu, `/background model`, or `/background model provider/model effort`. No default or fallback model is used. The selection is user-local in `background-manager.json` in Pi's agent directory. Deterministic watches and jobs do not require it.
+First select a manager model **and** effort with **Model** in the `/background` menu, `/background model`, or `/background model provider/model effort`. In the TUI, type to filter models as in Pi's `/model` picker, then choose the manager effort. This does not change the main session model. No default or fallback model is used. The selection is user-local in `background-manager.json` in Pi's agent directory. Deterministic watches and jobs do not require it.
 
 ```js
 return await tools.background_watch({
