@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { CHANGED, REQUEST } from "./status.mjs";
 import { delivery, clip } from "./notices.mjs";
 import { readOutput } from "./output.mjs";
@@ -21,6 +22,11 @@ const fail = (s) => {
   throw Error(s);
 };
 export function controller(pi) {
+  // Prevent a manager inspection (including nested tool composition) from managing its own scheduler. Other parent calls remain independent.
+  const inspection = new AsyncLocalStorage();
+  function externalControl() {
+    if (inspection.getStore()) fail("invalid: recursive background control");
+  }
   let records = new Map(),
     sessionId,
     ctx,
@@ -129,7 +135,14 @@ export function controller(pi) {
     prune("watch");
     changed();
   }
-  const notices = delivery(pi, () => ctx, ready, take, changed);
+  const notices = delivery(
+    pi,
+    () => ctx,
+    ready,
+    take,
+    changed,
+    () => all().filter((x) => live(x) && x.state !== "ready"),
+  );
   function stopWait(w) {
     clearTimeout(w.timer);
     clearTimeout(w.deadline);
@@ -137,6 +150,7 @@ export function controller(pi) {
     scheduledChecks = scheduledChecks.filter((f) => f.w !== w);
     w.params = undefined;
     w.toolCtx = undefined;
+    w.manager = undefined;
   }
   function finish(w, outcome, evidence) {
     if (records.get(w?.id) !== w || !w || w.state !== "waiting") return;
@@ -151,38 +165,50 @@ export function controller(pi) {
   }
   function finishLink(w, j) {
     const output = readOutput(j).output;
-    finish(
-      w,
-      j.reason,
-      JSON.stringify({
-        jobId: j.id,
-        exitCode: j.exitCode,
-        signal: j.signal,
-        reason: j.reason,
-        output: output.slice(-1536),
-        outputIncomplete: j.incomplete,
-      }),
-    );
+    if (w.state !== "waiting") return;
+    const evidence = JSON.stringify({
+      jobId: j.id,
+      exitCode: j.exitCode,
+      signal: j.signal,
+      reason: j.reason,
+      output: output.slice(-1536),
+      outputIncomplete: j.incomplete,
+    });
+    if (w.manager) {
+      w.manager.evidence = evidence;
+      queue(w, 0);
+    } else finish(w, j.reason, evidence);
   }
-  function link(j, p) {
+  function link(j, p, managed) {
     if (j.link) {
       const w = records.get(j.link);
       if (!w && j.wasSubmitted)
         fail("unknown_handle: previous completion watch expired");
-      if (w && w.state !== "cancelled") return w;
+      if (w && w.state !== "cancelled") {
+        if ((w.intent ?? "") !== (p.intent ?? ""))
+          fail("conflict: job already has a different completion watch");
+        return w;
+      }
     }
     if (active("watch").length >= 64) fail("capacity: too many watches");
     const w = add("watch", p.label);
     w.jobId = j.id;
     w.source = "job";
+    if (managed) Object.assign(w, managed);
     j.link = w.id;
+    deadline(w, p.timeoutSeconds);
     if (j.state === "finished") finishLink(w, j);
-    else deadline(w, p.timeoutSeconds);
     return w;
   }
   function deadline(w, s) {
     if (s)
-      w.deadline = setTimeout(() => finish(w, "timeout"), s * 1000).unref();
+      w.deadline = setTimeout(
+        () =>
+          w.manager
+            ? quiet(w, "blocked", "Watch deadline reached")
+            : finish(w, "timeout"),
+        s * 1000,
+      ).unref();
   }
   function drain() {
     while (samples < 4 && scheduledChecks.length) {
@@ -213,27 +239,114 @@ export function controller(pi) {
       else go();
     });
   }
+  function quiet(w, outcome, evidence) {
+    if (outcome === "blocked") return finish(w, outcome, evidence);
+    warming--;
+    w.state = outcome;
+    w.outcome = outcome;
+    w.evidence = evidence;
+    w.endedAt = Date.now();
+    stopWait(w);
+    prune("watch");
+    changed();
+  }
+  async function manage(w) {
+    const m = w.manager,
+      signal = w.ctrl.signal;
+    // Report the stall even if a nested tool ignores abort. Its physical slot stays occupied until it returns.
+    const guard = setTimeout(
+      () => finish(w, "blocked", "Manager evaluation timed out"),
+      180000,
+    ).unref();
+    try {
+      const { evaluate } = await import("./manager.mjs");
+      signal.throwIfAborted();
+      const d = await inspection.run(true, () =>
+        evaluate({
+          c: w.toolCtx,
+          selected: m.selected,
+          intent: w.intent,
+          evidence: m.evidence,
+          note: m.note,
+          signal,
+          usage: (r) => {
+            if (!signal.aborted)
+              pi.appendUsage?.({
+                kind: "background_manager",
+                provider: r.provider,
+                model: r.model,
+                usage: r.usage,
+              });
+          },
+        }),
+      );
+      if (signal.aborted) return;
+      if (d.action === "wake") return finish(w, "escalated", d.note);
+      if (d.action !== "rearm")
+        return quiet(w, d.action === "finish" ? "finished" : "blocked", d.note);
+      m.note = d.note;
+      m.evidence = undefined;
+      if (d.tool) {
+        w.params = { args: d.args, filter: d.filter };
+        w.probe = d.tool;
+      }
+      queue(w, (d.afterSeconds ?? w.interval) * 1000);
+    } catch {
+      if (!signal.aborted)
+        quiet(
+          w,
+          "blocked",
+          "Manager evaluation failed; inspect configuration, provider and tool availability",
+        );
+    } finally {
+      clearTimeout(guard);
+    }
+  }
   async function sample(w) {
-    if (w.state !== "waiting" || !w.params) return;
+    if (w.state !== "waiting") return;
+    if (w.manager && !w.params) return manage(w);
+    if (!w.params) return;
     const { args, filter } = w.params,
       signal = w.ctrl.signal;
     try {
-      const { result, isError } = await w.toolCtx.executeTool(w.source, args, {
-        signal,
-      });
+      const inspect = () =>
+        w.toolCtx.executeTool(w.probe ?? w.source, args, {
+          signal,
+        });
+      const { result, isError } = await (w.manager
+        ? inspection.run(true, inspect)
+        : inspect());
       if (signal.aborted) return;
       if (isError)
-        return finish(w, "tool_error", "Source tool returned an error");
+        return w.manager
+          ? quiet(w, "blocked", "Probe tool returned an error")
+          : finish(w, "tool_error", "Source tool returned an error");
       const { sampleValue, project } = await import("./sample.mjs");
       signal.throwIfAborted();
       const value = sampleValue(result);
       const hit = await projectSlot(() => project(filter, value, signal));
       if (signal.aborted) return;
-      if (hit) finish(w, "match", hit);
-      else queue(w, w.interval * 1000);
+      if (hit && w.manager) {
+        // A broad predicate may remain true for hours. Don't buy another evaluation for the same observation.
+        const signature = JSON.stringify([w.probe, args, hit]);
+        if (w.manager.lastHit === signature) {
+          queue(w, w.interval * 1000);
+          return;
+        }
+        w.manager.lastHit = signature;
+        w.manager.evidence = clip(hit, 4096);
+        w.params = undefined;
+        await manage(w);
+      } else if (hit) finish(w, "match", hit);
+      else {
+        if (w.manager) w.manager.lastHit = undefined;
+        queue(w, w.interval * 1000);
+      }
     } catch (e) {
       if (!signal.aborted)
-        finish(w, "check_error", String(e.message).slice(0, 256));
+        w.manager
+          ? quiet(w, "blocked", "Probe failed")
+          : finish(w, "check_error", String(e.message).slice(0, 256));
     }
   }
   function queue(w, ms) {
@@ -249,6 +362,7 @@ export function controller(pi) {
       fail("unavailable: inactive session");
   }
   async function start(p, c, signal) {
+    externalControl();
     const gen = generation;
     const { run } = await import("./run.mjs");
     signal?.throwIfAborted();
@@ -297,13 +411,39 @@ export function controller(pi) {
     return { id: j.id, ...(w ? { watchId: w.id } : {}) };
   }
   async function watch(p, c, signal) {
+    externalControl();
     assertOwner(c);
+    const gen = generation;
+    let managed;
+    if (p.intent !== undefined) {
+      if (!p.intent.trim() || Buffer.byteLength(p.intent) > 4096)
+        fail("invalid: intent must be 1..4096 bytes");
+      const { selection } = await import("./manager.mjs");
+      managed = {
+        intent: p.intent,
+        manager: { selected: await selection(c) },
+        ctrl: new AbortController(),
+        toolCtx: c,
+        interval: p.intervalSeconds ?? 60,
+      };
+      signal?.throwIfAborted();
+      assertOwner(c);
+      if (gen !== generation) fail("unavailable: session changed");
+    }
     if (p.jobId) {
       const j = get(p.jobId);
       if (j.kind !== "job") fail("invalid: expected job");
-      return { id: link(j, p).id };
+      return { id: link(j, p, managed).id };
     }
-    const gen = generation;
+    if (managed) {
+      if (active("watch").length >= 64) fail("capacity: too many watches");
+      const w = Object.assign(add("watch", p.label), managed, {
+        source: "manager",
+      });
+      deadline(w, p.timeoutSeconds);
+      queue(w, 0);
+      return { id: w.id };
+    }
     const { bounded } = await import("./sample.mjs");
     signal?.throwIfAborted();
     assertOwner(c);
@@ -350,9 +490,11 @@ export function controller(pi) {
       noticeState: x.state,
       outcome: x.outcome,
       evidence: x.evidence,
+      ...(x.deliveryError ? { error: x.deliveryError } : {}),
     };
   }
   function cancel(p) {
+    externalControl();
     const x = get(p.id);
     let did = false;
     if (x.kind === "watch" && live(x) && !x.proposed) {
@@ -405,6 +547,7 @@ export function controller(pi) {
   );
   return {
     start,
+    retry: notices.retry,
     watch,
     read,
     cancel,

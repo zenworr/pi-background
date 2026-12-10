@@ -1,40 +1,56 @@
 # Pi Background
 
-Run a command once and let Pi continue when it exits. To wait for something outside the shell, watch a Pi or MCP tool until it returns the value you need. Neither kind of wait needs a model turn to check for completion.
+Run a shell job, wait for a fact, or delegate a judgment. A job executes once. A watch decides when the creating agent needs another turn. Polling a tool with a jq filter does not call a model.
 
 ```sh
 pi install git:github.com/zenworr/pi-background@main
 ```
 
-Requires Pi 1.8 or later and Node.js 24 or later. Shell jobs use Bash on Linux or macOS. Tool watches need `jq` on `PATH`.
+Requires Pi 1.9+, Node 24+, and Bash on Linux or macOS. Tool probes require `jq`.
 
-## Run a job
+### Run a job
 
 ```js
-// Pi Code Mode: start the tests, keep the handles, and leave the turn free.
 return await tools.background_run({ command: 'npm test', wakeOnExit: true });
 ```
 
-The result contains a job `id` and a `watchId`. Pi gets the exit status and an output excerpt when the job finishes. Omit `wakeOnExit` to run silently. To request a wake later, call `background_watch({ jobId: id })`. Both forms use the exit event; there is no need to poll the job.
+This returns a job `id` and an exit `watchId`. Omit `wakeOnExit` to run silently. Attach `background_watch({jobId})` later, including after a retained job has exited. Direct exit watches wake on any exit code.
 
-## Watch a tool result
-
-For example, if `build_status` returns `{state, url}`, select the terminal result with `jq`:
+### Wait for a fact
 
 ```js
 return await tools.background_watch({
   tool: 'build_status', args: { build: 42 },
-  filter: 'select(.state == "passed" or .state == "failed") | {state, url}',
-  intervalSeconds: 15, timeoutSeconds: 900
+  filter: 'select(.state == "failed") | {state, url}',
+  intervalSeconds: 30, timeoutSeconds: 900
 });
 ```
 
-Watch a tool that **reads** the result, not one that starts the build. The first check runs promptly. Later checks wait for the previous one to finish, then wait the interval (60 seconds by default). The filter receives structured content when available, otherwise text. For a native MCP tool, inspect its result envelope to find the field to select. `empty` or `null` keeps waiting; the first other value, including `false`, wakes Pi once. A check error or deadline ends the watch.
+Use a result reader, not the action that starts work. The first check runs promptly. Later checks wait for the previous one, then the interval (60 s by default). The filter receives structured content when available, otherwise text. Check the result envelope for native MCP tools. `null` or no output keeps waiting; the first other output, including `false`, wakes Pi once.
 
-## Inspect or stop work
+### Delegate a judgment
 
-- `background_list({})` lists active work. Pass `includeFinished: true` to see recent results. Use `/background` for the interactive view.
-- `background_read({ id })` returns job output and exit status, or a watch’s outcome and evidence. Pass the last `cursor` to read only new output. Jobs retain the last 16,384 UTF-16 units of combined stdout and stderr; redirect output to a file if you need a full log.
-- `background_cancel({ id: watchId })` cancels an unsent notice and leaves the job running. Passing a **job ID** instead stops its process group and cancels its pending exit watch.
+First select a manager model **and** effort with `/background-manager` in the TUI or `/background-manager provider/model effort`. No default or fallback model is used. The selection is user-local in `background-manager.json` in Pi's agent directory. Deterministic watches and jobs do not require it.
 
-Jobs and watches have no deadline unless you set `timeoutSeconds`. A job deadline stops the process group; a watch deadline stops only the wait. Both belong to the current session branch: switching branches, reloading Pi, or quitting clears the handles and stops managed work.
+```js
+return await tools.background_watch({
+  intent: 'Watch build 42 in acme/api. Wake me for a code regression. If a runner retry is underway, keep watching. Finish quietly if it passes.',
+  label: 'API build 42'
+});
+```
+
+The manager gets the intent, relevant tool evidence and a short previous observation, not the creator's conversation. It can inspect using the creator's callable tools. It calls tools directly rather than through Code Mode; it cannot start or cancel its own jobs or watches. Its mandate is to investigate, not to change work; this is **not a read-only sandbox**. A managed watch sends that evidence to the selected provider. It can finish quietly, escalate, report that it is blocked, or set a jq probe that calls **the manager**, not the creator, when a result matches. It can also watch for a change in a small result it already inspected, or schedule a timed reevaluation. A blocked watch reports the problem to the creator rather than silently polling forever. Manager requests are recorded as `background_manager` usage; model-free probes do not call the manager.
+
+Use `{jobId, intent}` to have the manager evaluate an exit, without model polling while the process runs. One job has one completion watch; don't add `wakeOnExit` first if you want managed evaluation. Give jobs and watches descriptive labels, and include stable resource identifiers in intents.
+
+### Delivery and cleanup
+
+Ready results join an active run at settlement. Before starting a new idle turn the extension asks Pi to compact using its configured compactor, then delivers the batch. Already compacted or too small means proceed. A cancelled or failed compaction keeps evidence pending for the next run; use `/background-retry` to try idle delivery again. The extension's cache-warming vote is unchanged.
+
+Before a run settles, a changed set of still-running work can prompt one cleanup step. Cancel only work no longer needed. There is no automatic turn-end cancellation.
+
+- `background_list({})` or `/background`: inspect this branch. `includeFinished: true` includes recent finished records.
+- `background_read({id})`: get the result and outcome. For jobs, pass the previous `cursor` to read new output. Jobs keep the last 16,384 UTF-16 units of combined stdout/stderr; redirect to a file for a full log.
+- `background_cancel({id})`: cancelling a watch stops its wait, **not** its job. Cancelling a job stops its process group and suppresses its pending exit watch.
+
+Jobs and watches have no overall deadline unless you set `timeoutSeconds`. Switching branches, reloading Pi or quitting clears the handles and stops managed work.

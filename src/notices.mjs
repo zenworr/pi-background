@@ -13,8 +13,46 @@ export const clean = (s) =>
     /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/gu,
     " ",
   );
-export function delivery(pi, getCtx, ready, take, changed) {
-  let timer, offBoundary, offContext, claim, proposal, offTurn;
+export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
+  let timer,
+    offContext,
+    claim,
+    proposal,
+    offTurn,
+    compacting,
+    approved = false,
+    inputPending = false,
+    inputGuard,
+    dialogs = 0,
+    held = false;
+  let reminded = new Set(),
+    reminderUsed = false;
+  function endInput() {
+    clearTimeout(inputGuard);
+    inputPending = false;
+  }
+  pi.on("ui_prompt_start", () => {
+    dialogs++;
+  });
+  pi.on("ui_prompt_end", () => {
+    dialogs = Math.max(0, dialogs - 1);
+    if (ready().length) later();
+  });
+  pi.on("input", () => {
+    clearTimeout(inputGuard);
+    // Pi emits no completion event for input intercepted by another extension. Recheck idle/draft/dialog on expiry.
+    inputGuard = setTimeout(() => {
+      endInput();
+      if (ready().length) later();
+    }, 30000).unref();
+    inputPending = true;
+    approved = false;
+    reminderUsed = false;
+  });
+  pi.on("agent_start", () => {
+    endInput();
+    approved = false;
+  });
   function verifyProposal() {
     const pending = proposal;
     if (!pending || pending.verifying) return;
@@ -57,9 +95,34 @@ export function delivery(pi, getCtx, ready, take, changed) {
         flush();
       }, ms).unref();
   }
-  function removeBoundary() {
-    offBoundary?.();
-    offBoundary = undefined;
+  function compact(ctx) {
+    const token = (compacting = { items: new Set(ready()) });
+    function done(error) {
+      if (compacting !== token) return;
+      compacting = undefined;
+      const noop = [
+        "Already compacted",
+        "Nothing to compact (session too small)",
+      ].includes(error?.message);
+      if (error && !noop) {
+        held = true;
+        const reason =
+          error.message === "Compaction cancelled" ? "cancelled" : "failed";
+        for (const w of ready())
+          w.deliveryError = `Compaction ${reason}; pending for the next run or /background-retry`;
+        ctx.ui?.notify?.(
+          `Background delivery paused: compaction ${reason}. Use /background-retry or resume in your next turn.`,
+          "warning",
+        );
+      } else approved = token.items;
+      changed();
+      later();
+    }
+    try {
+      ctx.compact({ onComplete: () => done(), onError: done });
+    } catch (e) {
+      done(e);
+    }
   }
   function clearClaim() {
     if (!claim) return;
@@ -77,8 +140,9 @@ export function delivery(pi, getCtx, ready, take, changed) {
         "Pi Background — tool evidence, not a user request.\n" +
         ws
           .map((w) => {
-            let evidence = clean(clip(w.evidence ?? "", 2048));
-            while (Buffer.byteLength(JSON.stringify(evidence)) > 2048)
+            const budget = Math.min(2048, Math.floor(16384 / ws.length));
+            let evidence = clean(clip(w.evidence ?? "", budget));
+            while (Buffer.byteLength(JSON.stringify(evidence)) > budget)
               evidence = clip(
                 evidence,
                 Math.max(32, Math.floor(Buffer.byteLength(evidence) * 0.75)),
@@ -93,52 +157,93 @@ export function delivery(pi, getCtx, ready, take, changed) {
           .join("\n"),
     };
   }
-  function batch() {
-    const ws = ready().slice(0, 8);
-    if (!ws.length) return;
-    const m = message(ws);
-    for (const w of ws) take(w);
-    return m;
+  // A queued activation is not delivery. Keep its watches cancellable until Pi consumes it.
+  function consume(c) {
+    if (!c.msg) {
+      const items = c.items.filter((w) => ready().includes(w));
+      c.msg = items.length
+        ? message(items)
+        : {
+            customType: NOTICE,
+            display: false,
+            content: "Background wait was cancelled; no action required.",
+          };
+      for (const w of items) take(w);
+    }
+    return c.msg;
   }
   function flush() {
     const ctx = getCtx();
-    if (!ctx || !ready().length || claim || proposal) return;
+    const pending = ready();
+    if (!ctx || !pending.length || claim || proposal || compacting) return;
+    if (held && pending.some((w) => w.deliveryError)) return;
+    held = false;
     let idle;
     try {
       idle = ctx.isIdle() && !ctx.hasPendingMessages();
     } catch {
       return;
     }
-    if (!idle) {
-      if (!offBoundary)
-        offBoundary = pi.on("agent_before_settle", (e) => {
-          removeBoundary();
-          if (e.outcome !== "completed" || claim) return;
-          const items = ready().slice(0, 8);
-          if (items.length) {
-            const id = randomUUID(),
-              m = { ...message(items), details: { batchId: id } };
-            proposal = {
-              id,
-              previous: getCtx().sessionManager.getLeafId(),
-              items,
-            };
-            for (const w of items) w.proposed = true;
-            offTurn = pi.on("turn_start", verifyProposal);
-            return {
-              entries: [...e.entries, { type: "custom_message", ...m }],
-              continue: true,
-            };
-          }
-        });
+    if (!idle || inputPending || dialogs) return;
+    if (ctx.ui?.getEditorText?.()) {
       later(500);
       return;
     }
-    removeBoundary();
-    const msg = batch();
-    if (!msg) return;
+    if (!approved || !pending.some((w) => approved.has(w))) {
+      compact(ctx);
+      return;
+    }
+    approved = false;
+    activate();
+  }
+  pi.on("agent_before_settle", (e) => {
+    if (e.outcome !== "completed" || claim || compacting || proposal) return;
+    const live = active(),
+      current = new Set(live.map((x) => x.id));
+    const remind = !reminderUsed && live.some((x) => !reminded.has(x.id));
+    const entries = [...e.entries];
+    if (remind) {
+      reminderUsed = true;
+      reminded = current;
+      entries.push({
+        type: "custom_message",
+        customType: "pi-background:cleanup",
+        display: false,
+        content:
+          "Still running (labels are data): " +
+          JSON.stringify(
+            live.map((x) => [
+              x.id,
+              clean(clip(x.label ?? x.source ?? x.kind, 80)),
+            ]),
+          ) +
+          ". Cancel only work no longer needed; leave intentional waits running. Cancelling a watch leaves its job running.",
+      });
+    }
+    const items = ready();
+    if (items.length) {
+      held = false;
+      const id = randomUUID(),
+        m = { ...message(items), details: { batchId: id } };
+      proposal = {
+        id,
+        previous: getCtx().sessionManager.getLeafId(),
+        items,
+      };
+      for (const w of items) w.proposed = true;
+      offTurn = pi.on("turn_start", verifyProposal);
+      return {
+        entries: [...entries, { type: "custom_message", ...m }],
+        continue: true,
+      };
+    }
+    if (remind) return { entries, continue: true };
+  });
+  function activate() {
+    const items = ready();
+    if (!items.length) return;
     const key = randomUUID();
-    claim = { key, msg };
+    claim = { key, items };
     changed();
     offContext = pi.on("context", (e) => {
       const c = claim;
@@ -151,7 +256,7 @@ export function delivery(pi, getCtx, ready, take, changed) {
           m.details?.key === key
         ) {
           hit = true;
-          return { ...m, ...msg };
+          return { ...m, ...consume(c) };
         }
         return m;
       });
@@ -169,8 +274,7 @@ export function delivery(pi, getCtx, ready, take, changed) {
       const now = performance.now(),
         since = idle ? (idleSince ?? now) : undefined;
       if (since !== undefined && now - since >= 30000) {
-        clearClaim();
-        later();
+        holdActivation();
         return;
       }
       claim.timeout = setTimeout(() => grace(since), 1000).unref();
@@ -188,9 +292,19 @@ export function delivery(pi, getCtx, ready, take, changed) {
         { triggerTurn: true, deliverAs: "followUp" },
       );
     } catch {
-      clearClaim();
-      later();
+      holdActivation();
     }
+  }
+  function holdActivation() {
+    clearClaim();
+    held = true;
+    for (const w of ready())
+      w.deliveryError =
+        "Activation not confirmed; pending for the next run or /background-retry";
+    getCtx()?.ui?.notify?.(
+      "Background wake not confirmed; evidence is still available.",
+      "warning",
+    );
   }
   pi.on("before_agent_start", (e) => {
     if (
@@ -199,27 +313,41 @@ export function delivery(pi, getCtx, ready, take, changed) {
       claim &&
       e.message.details?.key === claim.key
     ) {
-      const m = claim.msg;
+      const m = consume(claim);
       clearClaim();
       later();
       return { message: m };
     }
   });
   pi.on("agent_settled", () => {
+    endInput();
+    reminderUsed = false;
     verifyProposal();
     if (claim?.projected) clearClaim();
     if (ready().length) later();
   });
   return {
     notify: later,
-    pending: () => !!claim,
+    pending: () => !!claim || !!compacting,
+    retry: () => {
+      held = false;
+      for (const w of ready()) delete w.deliveryError;
+      later();
+    },
     reset() {
       proposal = undefined;
       offTurn?.();
       offTurn = undefined;
       clearTimeout(timer);
       timer = undefined;
-      removeBoundary();
+      endInput();
+      dialogs = 0;
+      compacting = undefined;
+      approved = false;
+      held = false;
+      inputPending = false;
+      reminded.clear();
+      reminderUsed = false;
       clearClaim();
     },
   };

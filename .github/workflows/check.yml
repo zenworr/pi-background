@@ -14,4 +14,10 @@ jobs:
       - run: jq --version
       - run: npm install --ignore-scripts
       - run: npm test
-      - run: npm pack --dry-run
+      - name: Load the packed extension in Pi and run the SDK scenarios
+        run: |
+          dist=$(mktemp -d)
+          archive=$(npm pack --silent --pack-destination "$dist")
+          tar -xzf "$dist/$archive" -C "$dist"
+          ln -s "$PWD/node_modules" "$dist/package/node_modules"
+          BACKGROUND_PACK_PATH="$dist/package" node --test test/sdk.test.mjs

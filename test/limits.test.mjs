@@ -43,7 +43,12 @@ test("escaped batch fits encoded budget; grace cannot retire a competing run", (
   };
   const d = delivery(
     pi,
-    () => ({ isIdle: () => idle, hasPendingMessages: () => false }),
+    () => ({
+      isIdle: () => idle,
+      compact: ({ onError }) =>
+        onError(Error("Nothing to compact (session too small)")),
+      hasPendingMessages: () => false,
+    }),
     () => items.filter((x) => !x.sent),
     (x) => (x.sent = true),
     () => {},
@@ -69,6 +74,8 @@ test("a rejected projection input does not starve later checks", async () => {
   const ctx = {
     sessionManager: { getSessionId: () => "src" },
     isIdle: () => true,
+    compact: ({ onError }) =>
+      onError(Error("Nothing to compact (session too small)")),
     hasPendingMessages: () => false,
     tools: [{ name: "query" }],
     executeTool: async (_, p) => ({

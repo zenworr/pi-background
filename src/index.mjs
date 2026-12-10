@@ -115,9 +115,10 @@ export default function background(pi) {
   register(
     "background_watch",
     "Wake on a job exit or a matching tool result",
-    "Supply jobId alone for event-driven completion, or tool, args and a jq filter. First non-null result wakes once (false matches). Tool polls never overlap. Default interval: 60 s.",
+    "Watch a fact with tool, args and jq filter (false matches; null waits), or delegate judgment with intent. A managed watch investigates and selects its own model-free rearm condition. jobId starts either kind on exit. Polls never overlap; default interval 60 s.",
     object({
       jobId: opt(str),
+      intent: opt(T.String({ minLength: 1, maxLength: 4096 })),
       tool: opt(str),
       args: opt(T.Object({}, { additionalProperties: true })),
       filter: opt(str),
@@ -126,7 +127,14 @@ export default function background(pi) {
       timeoutSeconds: sec,
     }),
     (p, ctx, s) => {
-      if (
+      if (p.intent !== undefined) {
+        if (
+          p.tool !== undefined ||
+          p.args !== undefined ||
+          p.filter !== undefined
+        )
+          throw Error("invalid: choose intent or a deterministic probe");
+      } else if (
         p.jobId
           ? p.tool !== undefined ||
             p.args !== undefined ||
@@ -138,7 +146,12 @@ export default function background(pi) {
       return c.watch(p, ctx, s);
     },
     {
-      reachesTools: (p) => (typeof p.tool === "string" ? [p.tool] : []),
+      reachesTools: (p) =>
+        p.intent !== undefined
+          ? "all"
+          : typeof p.tool === "string"
+            ? [p.tool]
+            : [],
       promptGuidelines: [
         "Use background_watch on a repeatable result reader, not the action that starts work. Monitor open-ended waits only when explicitly requested.",
       ],
@@ -194,6 +207,18 @@ export default function background(pi) {
       );
     },
   );
+  pi.registerCommand("background-retry", {
+    description:
+      "Retry pending background delivery after compaction was declined or failed",
+    handler: async () => c.retry(),
+  });
+  pi.registerCommand("background-manager", {
+    description: "Select the background manager model and thinking effort",
+    handler: async (args, ctx) => {
+      const { configure } = await import("./manager.mjs");
+      await configure(args, ctx);
+    },
+  });
   pi.registerCommand("background", {
     description: "Inspect jobs and watches for this branch",
     handler: async (_, ctx) => {
