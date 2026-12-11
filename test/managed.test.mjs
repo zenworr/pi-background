@@ -363,11 +363,23 @@ test("an unsent wake keeps its job's output file; line-truncated evidence gets a
 test("a job keeps running and finishing when its output file fails", async (t) => {
   const { outputFiles } = await import("../src/files.ts");
   const { run } = await import("../src/run.ts");
-  const { createWriteStream } = await import("node:fs");
-  // /dev/full fails every write with ENOSPC, like a full disk. The job writes far more than one buffer, so the
-  // pipe is paused for backpressure when the failure arrives.
+  const { Writable } = await import("node:stream");
+  // A real Writable that accepts the first chunk slowly (so the pipe is paused for backpressure), then fails
+  // with ENOSPC like a full disk. Works on every platform, unlike /dev/full.
+  let calls = 0;
   const f = outputFiles({
-    open: () => createWriteStream("/dev/full", { flags: "w" }),
+    open: () =>
+      new Writable({
+        highWaterMark: 1024,
+        write(_chunk, _enc, cb) {
+          if (++calls === 1) return setTimeout(cb, 50);
+          cb(
+            Object.assign(Error("ENOSPC: no space left on device, write"), {
+              code: "ENOSPC",
+            }),
+          );
+        },
+      }),
   });
   t.after(() => f.clear());
   const j = {
