@@ -472,7 +472,9 @@ def big_batch_keeps_evidence_valid():
         pi.prompt("read it")
         for n in notices:
             ev = json.loads(n["evidence"])  # must be valid JSON
-            assert "background_read" in ev["note"] and ev["jobId"].startswith("job_") and ev["exitCode"] in (0, 1, 2), ev
+            # 20 KB of output each, 16 in a 50 KB wake: shortened, with the job's full output file.
+            assert ev["jobId"].startswith("job_") and ev["exitCode"] in (0, 1, 2), ev
+            assert ev.get("outputFile") is None or os.path.getsize(ev["outputFile"]) == 20000, ev
         full = pi.tool_results()[-1]
         assert full.count('\\\\\\\"') > 500 or full.count('\\"') > 500, full[:300]
     finally:
@@ -508,7 +510,8 @@ def big_batch_tool_matches_keep_value():
             ev = json.loads(n["evidence"])
             assert "preview" in ev, (len(notices), n)
             assert n["outcome"] == "match" and ev["preview"].startswith('{"id":"B') and '"state":"done"' in ev["preview"], ev
-            assert "background_read" in ev["note"], ev
+            # Each value (~32 KB) fits one result, so no file; the note points to background_read for the rest.
+            assert "background_read" in ev["note"] or "Full evidence" in ev["note"], ev
         pi.script("main", [code("const r = []; for (const id of " + json.dumps([n["id"] for n in notices]) + ") r.push((await tools.background_read({id})).evidence.length); return r"), {"text": "read"}])
         pi.prompt("read them")
         lens = json.loads(json.loads(pi.tool_results()[-1])["content"][-1]["text"])
@@ -681,14 +684,18 @@ def no_friction_limits_and_compaction_toggle():
              "while ((await tools.background_read({id: w.id})).noticeState === 'waiting');"
              "const big = await tools.background_run({command: 'head -c 3000000 /dev/zero | tr \\\\0 y'});"
              "while ((await tools.background_read({id: big.id})).state !== 'finished');"
-             "let cursor = 0, total = 0; for (;;) { const r = await tools.background_read({id: big.id, cursor}); total += r.output.length; cursor = r.cursor; if (!r.more) break; }"
-             "return {out: (await tools.background_read({id: j.id})).output, matched: (await tools.background_read({id: w.id})).evidence, slow: slow.id, managed: m.id, total}"),
+             # Like Pi's bash tool: the result shows the last 50 KB; the full output is in outputFile.
+             "const br = await tools.background_read({id: big.id});"
+             "return {out: (await tools.background_read({id: j.id})).output, matched: (await tools.background_read({id: w.id})).evidence, slow: slow.id, managed: m.id, shown: br.output.length, truncated: br.truncated, file: br.outputFile}"),
         {"text": "ok"},
     ], manager=[{"text": {"action": "rearm", "afterSeconds": 30 * 86400, "note": "waiting"}}])
     try:
         pi.prompt()
         r = pi.tool_results()[0]
-        assert '\\"out\\":\\"1000000\\"' in r and '\\"total\\":3000000' in r and '\\"matched\\":\\"\\\\\\"open\\\\\\"\\"' in r, r[-600:]
+        assert '\\"out\\":\\"1000000\\"' in r and '\\"matched\\":\\"\\\\\\"open\\\\\\"\\"' in r, r[-600:]
+        res = json.loads(re.search(r'\{\\"out\\".*?\}', r).group(0).replace('\\"', '"').replace('\\\\', '\\'))
+        assert res["truncated"] is True and res["shown"] <= 51200, res
+        assert os.path.getsize(res["file"]) == 3_000_000, res
         assert "IIII" in pi.manager_requests()[0]["messages"], "manager did not receive the long intent"
         # Another Pi process (sharing the agent directory) turns compaction off.
         (pi.agent / "background.json").write_text(json.dumps({"compactBeforeWake": False}))
@@ -707,6 +714,32 @@ def no_friction_limits_and_compaction_toggle():
         assert json.loads((pi.agent / "background.json").read_text()) == {"compactBeforeWake": True}
     finally:
         pi.close()
+
+
+@scenario
+def large_output_goes_to_a_file_like_pi():
+    """A job with 3 MB of output wakes the agent with at most 50 KB in total, ending with its final line and the
+    path of a 0600 file that holds all of it; the file is removed when the session ends."""
+    pi = Pi("bigfile", main=[
+        code("return await tools.background_run({command: 'while ! test -f ../gate; do sleep 0.05; done; head -c 3000000 /dev/zero | tr \\\\0 q; echo; echo LAST-LINE', wakeOnExit: true})"),
+        {"text": "ok"}, {"text": "woke"},
+    ])
+    try:
+        pi.prompt()
+        seen = len(pi.main_requests())
+        (pi.dir / "gate").write_text("1")
+        pi.wait(lambda: any("tool evidence, not a user request" in q["messages"] for q in pi.main_requests()[seen:]), 10, "wake")
+        msgs = json.loads(next(q for q in pi.main_requests()[seen:] if "tool evidence, not a user request" in q["messages"])["messages"])
+        notice = next(b["text"] for m in msgs for b in (m.get("content") or []) if isinstance(b, dict) and "tool evidence, not a user request" in b.get("text", ""))
+        assert len(notice.encode()) <= 51200, len(notice.encode())
+        ev = json.loads(json.loads(notice.splitlines()[1])["evidence"])
+        path = ev.get("outputFile")
+        assert path and os.path.getsize(path) == 3_000_011, ev
+        assert oct(os.stat(path).st_mode & 0o777) == "0o600"
+        assert "LAST-LINE" in notice, "the end of the output is missing from the wake"
+    finally:
+        pi.close()
+    assert not os.path.exists(path), "output file outlived the session"
 
 
 @scenario

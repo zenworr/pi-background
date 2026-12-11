@@ -345,3 +345,82 @@ test("manager cannot dispatch background controls through Code Mode", async () =
   assert.equal(result.action, "blocked");
   assert.equal(calls, 0);
 });
+
+test("an unsent wake keeps its job's output file; line-truncated evidence gets a file", async (t) => {
+  const { outputFiles } = await import("../src/files.ts");
+  const { headOf } = await import("../src/output.ts");
+  // 3,000 short lines: under 50 KB but over 2,000 lines, so it must spill to a file too.
+  const text = Array.from({ length: 3000 }, (_, i) => `line ${i}`).join("\n");
+  assert.equal(headOf(text).truncated, true);
+  const f = outputFiles();
+  t.after(() => f.clear());
+  const x = { id: "watch_test" };
+  f.save(x, text);
+  const { readFile } = await import("node:fs/promises");
+  assert.equal(await readFile(x.file, "utf8"), text);
+});
+
+test("a job keeps running and finishing when its output file fails", async (t) => {
+  const { outputFiles } = await import("../src/files.ts");
+  const { run } = await import("../src/run.ts");
+  const { createWriteStream } = await import("node:fs");
+  // /dev/full fails every write with ENOSPC, like a full disk. The job writes far more than one buffer, so the
+  // pipe is paused for backpressure when the failure arrives.
+  const f = outputFiles({
+    open: () => createWriteStream("/dev/full", { flags: "w" }),
+  });
+  t.after(() => f.clear());
+  const j = {
+    id: "job_enospc",
+    tail: Buffer.alloc(0),
+    bytes: 0,
+    incomplete: false,
+  };
+  const out = f.stream(j);
+  await new Promise((done) =>
+    run(j, "head -c 10000000 /dev/zero", "/tmp", 0, () => {}, done, out),
+  );
+  assert.equal(j.state, "finished");
+  assert.equal(j.bytes, 10000000);
+  assert.match(j.fileError ?? "", /ENOSPC/);
+  assert.equal(
+    j.file,
+    undefined,
+    "a failed file is not offered as the full output",
+  );
+});
+
+test("pruning never removes an output file a remaining watch still names", async (t) => {
+  const { existsSync } = await import("node:fs");
+  const pi = hooks();
+  const c = controller(pi);
+  const ctx = {
+    cwd: "/tmp",
+    sessionManager: { getSessionId: () => "s", getLeafId: () => "x" },
+    isIdle: () => false,
+    hasPendingMessages: () => false,
+    tools: [],
+  };
+  pi.emit("session_start", {}, ctx);
+  t.after(() => pi.emit("session_shutdown", {}, ctx));
+  const tick = () => sleep(2);
+  const job = await c.start({ command: "sleep 0.2; echo the-output" }, ctx);
+  const w1 = await c.watch({ jobId: job.id }, ctx);
+  c.cancel({ id: w1.id });
+  const w2 = await c.watch({ jobId: job.id }, ctx);
+  while (c.read({ id: job.id }).state !== "finished") await tick();
+  const file = c.read({ id: job.id }).outputFile;
+  for (let i = 0; i < 130; i++) {
+    const j = await c.start({ command: "true" }, ctx);
+    while (c.read({ id: j.id }).state !== "finished") await tick();
+  }
+  // Push the cancelled watch out: many cancelled watches on throwaway jobs.
+  for (let i = 0; i < 1030; i++) {
+    const j = await c.start({ command: "true" }, ctx);
+    c.cancel({ id: (await c.watch({ jobId: j.id }, ctx)).id });
+  }
+  assert.throws(() => c.read({ id: job.id }), /unknown or expired/);
+  assert.throws(() => c.read({ id: w1.id }), /unknown or expired/);
+  assert.equal(c.read({ id: w2.id }).noticeState, "ready");
+  assert.ok(existsSync(file));
+});

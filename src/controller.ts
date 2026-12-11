@@ -3,7 +3,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { CHANGED, REQUEST } from "./status.mjs";
 import { delivery, clip } from "./notices.ts";
-import { readOutput, page } from "./output.ts";
+import { readOutput, headOf, fileFields, DEFAULT_MAX_BYTES } from "./output.ts";
+import { outputFiles } from "./files.ts";
 import { settings, reload as reloadSettings } from "./settings.ts";
 import { later, cancel as cancelTimer } from "./timer.ts";
 const metadata = (x) => ({
@@ -47,6 +48,7 @@ export function controller(pi) {
     queuedProjects = [],
     closing = false;
   const jobs = new Set();
+  const files = outputFiles();
   const all = () => [...records.values()];
   const active = (k) => all().filter((x) => x.kind === k && live(x));
   const ready = () =>
@@ -123,21 +125,23 @@ export function controller(pi) {
     return x;
   }
   function prune(kind) {
-    // Finished records stay readable for a while. Jobs keep fewer: each can hold megabytes of output in memory.
+    // Finished records (and their output files) stay readable for a while.
     const done = all()
       .filter((x) => x.kind === kind && !live(x))
       .sort((a, b) => a.endedAt - b.endedAt);
     const keep = kind === "watch" ? 1024 : 128;
-    for (const x of done.slice(0, Math.max(0, done.length - keep)))
+    for (const x of done.slice(0, Math.max(0, done.length - keep))) {
       records.delete(x.id);
-    if (kind !== "job") return;
-    // Memory, not count, is the real limit for finished output: past 256 Mi units in total, the oldest finished
-    // jobs give up their output (their status stays readable and reports it as dropped).
-    let total = 0;
-    for (const x of done.toReversed()) {
-      if (!records.has(x.id) || !x.tail) continue;
-      total += x.tail.length;
-      if (total > 256 * 1024 * 1024) x.tail = "";
+      // A job's output file stays while its job or any watch record still names it; it goes with the last one.
+      files.remove(x.kind === "watch" ? x.file : undefined);
+      const jobFile = x.kind === "job" ? x.file : x.jobFile;
+      const jobId = x.kind === "job" ? x.id : x.jobId;
+      if (
+        jobFile &&
+        !records.has(jobId) &&
+        !all().some((w) => w.jobId === jobId)
+      )
+        files.remove(jobFile);
     }
   }
   function take(w) {
@@ -174,24 +178,30 @@ export function controller(pi) {
     w.sequence = ++sequence;
     w.outcome = outcome;
     w.evidence = evidence ?? "";
+    // Evidence larger than one result (by bytes or lines) also goes to a file, so the agent can read or
+    // search all of it.
+    // Measured escaped, as the result carries it: quotes and backslashes can double the size.
+    if (
+      headOf(w.evidence).truncated ||
+      Buffer.byteLength(JSON.stringify(w.evidence)) > DEFAULT_MAX_BYTES - 4096
+    )
+      files.save(w, w.evidence);
     stopWait(w);
     changed();
     notices.notify();
   }
   function finishLink(w, j) {
     const latest = readOutput(j);
-    const output = latest.output;
+    w.jobFile = j.file;
     if (w.state !== "waiting") return;
     const evidence = JSON.stringify({
       jobId: j.id,
       exitCode: j.exitCode,
       signal: j.signal,
       reason: j.reason,
-      output,
-      // Earlier output not included here; background_read({id: jobId, cursor: 0}) pages through what is kept.
-      ...(latest.skipped || latest.dropped
-        ? { earlierOutput: (latest.skipped ?? 0) + latest.dropped }
-        : {}),
+      output: latest.output,
+      ...(latest.truncated ? { truncated: true } : {}),
+      ...fileFields(j, "output"),
       outputIncomplete: j.incomplete,
     });
     if (w.manager) {
@@ -216,6 +226,8 @@ export function controller(pi) {
     }
     const w = add("watch", p.label);
     w.jobId = j.id;
+    // Set now, not at exit: a cancelled or replaced watch still has to keep the job's file alive.
+    w.jobFile = j.file;
     w.source = "job";
     if (managed) Object.assign(w, managed);
     j.link = w.id;
@@ -417,7 +429,7 @@ export function controller(pi) {
     if (process.platform === "win32" || !p.command.trim())
       fail("invalid: requires POSIX and a non-empty command");
     const j = add("job", p.label);
-    Object.assign(j, { tail: "", end: 0, incomplete: false });
+    Object.assign(j, { tail: Buffer.alloc(0), bytes: 0, incomplete: false });
     const w = p.wakeOnExit ? link(j, {}) : null;
     physicalJobs++;
     jobs.add(j);
@@ -438,7 +450,15 @@ export function controller(pi) {
       changed();
     }
     try {
-      run(j, p.command, c.cwd, p.timeoutSeconds, changed, done);
+      run(
+        j,
+        p.command,
+        c.cwd,
+        p.timeoutSeconds,
+        changed,
+        done,
+        files.stream(j),
+      );
     } catch (e) {
       Object.assign(j, {
         state: "finished",
@@ -514,19 +534,17 @@ export function controller(pi) {
         error: x.error,
         durationMs: (x.endedAt ?? Date.now()) - x.startedAt,
       };
-    // Evidence is unlimited; page it like job output so one read can't flood the context.
-    const ev = x.evidence ?? "",
-      start = p.cursor ?? 0;
-    if (!Number.isSafeInteger(start) || start < 0 || start > ev.length)
-      fail("invalid: cursor outside available range");
-    const { from, to } = page(ev, start);
+    if (p.cursor !== undefined) fail("invalid: cursor only applies to jobs");
+    // Like Pi's own tools: at most one result's worth, with the full evidence in a file.
+    const h = headOf(x.evidence ?? "");
     return {
       ...base,
       source: x.source,
       noticeState: x.state,
       outcome: x.outcome,
-      evidence: ev.slice(from, to),
-      ...(to < ev.length ? { cursor: to, more: true } : {}),
+      evidence: h.content,
+      ...(h.truncated ? { truncated: true } : {}),
+      ...fileFields(x, "evidence"),
       ...(x.deliveryError ? { error: x.deliveryError } : {}),
     };
   }
@@ -567,6 +585,8 @@ export function controller(pi) {
       ]);
       clearTimeout(timer);
     }
+    // The handles are gone, so their output files are too. Any job still writing ignores the removal.
+    files.clear();
     closing = shutdown;
     dirty = true;
     if (ctx) pi.events.emit(CHANGED, snapshot());

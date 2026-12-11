@@ -2,6 +2,7 @@ import { Type as T } from "typebox";
 import { Text, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { controller } from "./controller.ts";
 import { clean } from "./notices.ts";
+import { capResult } from "./output.ts";
 const str = T.String({ minLength: 1 }),
   opt = T.Optional,
   sec = opt(T.Integer({ minimum: 1 })),
@@ -33,13 +34,20 @@ const outputs = {
     changed: T.Boolean(),
     state: str,
   }),
-  background_list: object({ items: T.Array(object(meta)), warning: opt(str) }),
+  background_list: object({
+    items: T.Array(object(meta)),
+    warning: opt(str),
+    omitted: opt(T.Integer()),
+  }),
   background_read: T.Object({
     ...meta,
     output: opt(T.String()),
     cursor: opt(T.Integer()),
-    more: opt(T.Boolean()),
-    dropped: opt(T.Integer()),
+    truncated: opt(T.Boolean()),
+    outputFile: opt(str),
+    outputFileError: opt(str),
+    evidenceFile: opt(str),
+    evidenceFileError: opt(str),
     outputIncomplete: opt(T.Boolean()),
     exitCode: opt(nullable(T.Integer())),
     signal: opt(nullable(str)),
@@ -99,7 +107,7 @@ export default function background(pi) {
         // loop lets process exits, output and timers advance instead of starving the whole session.
         if (name === "background_read" || name === "background_list")
           await new Promise((r) => setImmediate(r));
-        const value = await fn(p, ctx, signal);
+        const value = capResult(await fn(p, ctx, signal));
         return {
           content: [{ type: "text", text: JSON.stringify(value) }],
           details: {},
@@ -182,7 +190,7 @@ export default function background(pi) {
       promptGuidelines: [
         "Use background_watch by default for waits expected to end soon and predictably; watch open-ended waits (reviews, other people) only when the user asks. Watch a repeatable result reader, not the action that starts work.",
         "Use background_watch intent when judging the result needs a model; a manager model the user picked with /background model checks it and wakes you only if needed. If no manager is set, ask the user or use {jobId} or {tool, args, filter}.",
-        "A background_watch wake with outcome blocked means the watch stopped; its evidence gives the reason (such as a manager quota or auth error) and intent. Once the cause is fixed, recreate it; otherwise use a model-free watch or tell the user. If a wake says evidence was shortened, background_read that id.",
+        "A background_watch wake with outcome blocked means the watch stopped; its evidence gives the reason (such as a manager quota or auth error) and intent. Once the cause is fixed, recreate it; otherwise use a model-free watch or tell the user. When a wake or background_read is shortened, read or search the file it names.",
       ],
     },
   );
@@ -198,8 +206,8 @@ export default function background(pi) {
   register(
     "background_read",
     "Read a background result",
-    "Read job output or stored watch evidence",
-    "Read job output and exit state, or watch evidence. Large results come in pages: when more is true, pass the returned cursor. dropped counts output no longer kept.",
+    "Read job output or watch evidence (large results point to a file)",
+    "Read job output and exit state, or watch evidence. Like bash, a result shows at most 50 KB / 2000 lines (the end of job output, the start of evidence); when truncated, outputFile or evidenceFile holds all of it. Pass the last cursor to read only newer job output.",
     object({
       id: str,
       cursor: opt(T.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),

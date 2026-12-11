@@ -48,7 +48,11 @@ export async function inspect(ctx, c, events) {
       if (s === stamp) return;
       stamp = s;
       body = [
-        ...(v.dropped ? [`[${v.dropped} units no longer retained]`] : []),
+        ...(v.truncated && (v.outputFile || v.evidenceFile)
+          ? [
+              `[Showing the latest part. Full output: ${v.outputFile ?? v.evidenceFile}]`,
+            ]
+          : []),
         ...safe(v.output || v.evidence || "(no output)").split("\n"),
       ];
       if (follow) scroll = Math.max(0, body.length - 12);

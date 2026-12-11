@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -75,7 +75,10 @@ test("a handle runs once, returns both streams and the exit code, and supports i
   await writeFile(join(p.cwd, "go"), "");
   assert.equal((await p.end(id)).exitCode, 7);
   const b = await p.read(id, a.cursor);
-  assert.deepEqual([b.output, b.dropped, b.signal], ["done", 0, null]);
+  assert.deepEqual(
+    [b.output, b.truncated, b.signal],
+    ["done", undefined, null],
+  );
   assert.deepEqual(await p.read(id, a.cursor), b);
   assert.equal(
     (await p.end(await p.start("wc -l < count"))).output.trim(),
@@ -84,29 +87,22 @@ test("a handle runs once, returns both streams and the exit code, and supports i
   assert.equal((await p.cancel(id)).changed, false);
 });
 
-test("large output is kept whole, paged by cursor, and preserves non-ASCII text", async (t) => {
+test("large output: a result shows Pi's 50 KB tail, the file holds all of it, non-ASCII intact", async (t) => {
   const p = await setup(t);
   const id = await p.start(
     "head -c 3000000 /dev/zero | tr '\\0' x; printf '🐈ok'",
   );
   const r = await p.end(id);
-  // Without a cursor: the latest page (1 Mi units). Nothing was evicted; earlier kept output is "skipped".
-  assert.equal(r.cursor, 3000004);
-  assert.equal(r.dropped, 0);
-  assert.equal(r.skipped + r.output.length, r.cursor);
-  assert.equal(r.output.length, 1024 * 1024);
+  // cursor counts bytes; the cat is 4 bytes in UTF-8.
+  assert.equal(r.cursor, 3000006);
+  assert.ok(Buffer.byteLength(r.output) <= 50 * 1024);
   assert.ok(r.output.endsWith("🐈ok"));
-  // From the start: pages until the end with no gap.
-  let cursor = 0,
-    total = 0;
-  for (;;) {
-    const page = await p.read(id, cursor);
-    assert.equal(page.dropped, 0);
-    total += page.output.length;
-    cursor = page.cursor;
-    if (!page.more) break;
-  }
-  assert.equal(total, 3000004);
+  assert.equal(r.truncated, true);
+  const full = await readFile(r.outputFile, "utf8");
+  assert.equal(Buffer.byteLength(full), 3000006);
+  assert.ok(full.endsWith("x🐈ok"));
+  assert.equal((await stat(r.outputFile)).mode & 0o777, 0o600);
+  // A cursor returns only newer output.
   assert.equal((await p.read(id, r.cursor - 2)).output, "ok");
   await assert.rejects(p.read(id, r.cursor + 1), /outside available range/);
 });
@@ -179,7 +175,11 @@ test("exit drains a final burst before returning the terminal status", async (t)
   );
   const r = await p.end(id);
   assert.equal(r.cursor, 262149);
-  assert.equal(r.output, "A".repeat(262144) + "FINAL");
+  assert.ok(r.output.endsWith("FINAL"));
+  assert.equal(
+    await readFile(r.outputFile, "utf8"),
+    "A".repeat(262144) + "FINAL",
+  );
 });
 
 test("failed launch becomes a terminal result", async (t) => {
@@ -213,4 +213,52 @@ test("old completions expire without evicting live work", async (t) => {
   for (let i = 0; i < 128; ++i) await p.end(await p.start("true"));
   await assert.rejects(p.read(first), /unknown or expired/);
   assert.equal((await p.read(live)).state, "running");
+});
+
+test("every tool result stays within Pi's 50 KB, even with escaping and long labels", async (t) => {
+  const p = await setup(t);
+  // Quotes double in JSON; a long label adds more.
+  const { id } = await p.call("background_run", {
+    command: `node -e 'process.stdout.write("\\"".repeat(51200))'`,
+    label: "L".repeat(200000),
+  });
+  const r = await p.end(id);
+  const read = await p.call("background_read", { id });
+  assert.ok(Buffer.byteLength(JSON.stringify(read)) <= 50 * 1024);
+  assert.equal(read.truncated, true);
+  assert.ok(read.outputFile);
+  assert.equal((await readFile(read.outputFile, "utf8")).length, 51200);
+  for (let i = 0; i < 40; i++)
+    await p.call("background_run", {
+      command: "true",
+      label: "M".repeat(5000),
+    });
+  const list = await p.call("background_list", { includeFinished: true });
+  assert.ok(Buffer.byteLength(JSON.stringify(list)) <= 50 * 1024);
+  assert.ok(r);
+});
+
+test("incremental reads never split a UTF-8 character", async (t) => {
+  const p = await setup(t);
+  const id = await p.start(
+    `node -e 'const b=Buffer.from("a🐈b"); process.stdout.write(b.subarray(0,3)); setTimeout(()=>process.stdout.write(b.subarray(3)),300)'`,
+  );
+  const a = await until(
+    () => p.read(id),
+    (r) => r.output === "a",
+  );
+  const r = await p.end(id);
+  const b = await p.read(id, a.cursor);
+  assert.equal(a.output + b.output, "a🐈b");
+  assert.equal(r.output, "a🐈b");
+});
+
+test("a slow disk pauses the job instead of buffering its output in memory", async (t) => {
+  const p = await setup(t);
+  const id = await p.start("head -c 30000000 /dev/zero");
+  const before = process.memoryUsage().rss;
+  const r = await p.end(id);
+  assert.equal((await stat(r.outputFile)).size, 30000000);
+  // Output went to disk, not to memory (generous bound: tail is 200 KB).
+  assert.ok(process.memoryUsage().rss - before < 200 * 1024 * 1024);
 });

@@ -2,9 +2,9 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { OUTPUT_KEPT } from "./output.ts";
+import { appendTail } from "./output.ts";
 import { later, cancel } from "./timer.ts";
-export function run(j, command, cwd, timeout, onChange, onDone) {
+export function run(j, command, cwd, timeout, onChange, onDone, out) {
   // Linux refuses a single argument over 128 KiB; longer scripts run from a private temporary file.
   // It is sourced so $0 stays "bash" and there are no positional arguments, as with bash -c; the first line
   // removes the helper variable that names the file.
@@ -72,12 +72,15 @@ export function run(j, command, cwd, timeout, onChange, onDone) {
     if (!killed) j.state = "running";
     onChange();
   });
+  // Bytes, not decoded text: the file is exact and memory holds only the recent tail.
   for (const s of [child.stdout, child.stderr])
-    s.setEncoding("utf8").on("data", (t) => {
-      j.end += t.length;
-      j.tail += t;
-      if (j.tail.length > OUTPUT_KEPT + 1024 * 1024)
-        j.tail = j.tail.slice(-OUTPUT_KEPT);
+    s.on("data", (b) => {
+      appendTail(j, b);
+      // Backpressure: a job that writes faster than the disk waits, instead of queuing output in memory.
+      if (!out.write(b)) {
+        s.pause();
+        out.onDrain(() => s.resume());
+      }
     });
   child.once("error", (e) => {
     removeScript();
@@ -97,10 +100,11 @@ export function run(j, command, cwd, timeout, onChange, onDone) {
       child.stderr.destroy();
     }, 500).unref();
   });
-  child.once("close", (c, s) => {
+  child.once("close", async (c, s) => {
     removeScript();
     cancel(deadline);
     clearTimeout(drain);
+    await out.close();
     Object.assign(j, {
       state: "finished",
       exitCode: code ?? c,

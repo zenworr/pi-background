@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 const TOKEN = "pi-background:activation:v1",
   NOTICE = "pi-background:notice:v1";
 export const clip = (s, n) => {
@@ -13,12 +14,9 @@ export const clean = (s) =>
     /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/gu,
     " ",
   );
-// A wake shares the model's context with the conversation. Size it to the model in use, not to a fixed
-// number: a quarter of the context window (about 4 bytes per token) for the whole message.
-function wakeBudget(ctx) {
-  const window = ctx?.model?.contextWindow;
-  return window > 0 ? Math.floor(window * 4 * 0.25) : 256 * 1024;
-}
+// A wake is a tool result the agent did not ask for: like Pi's own tools it carries at most DEFAULT_MAX_BYTES
+// (50 KB) in total. Large evidence is shortened to a valid summary with the path of a file that holds all of it.
+const WAKE_BYTES = DEFAULT_MAX_BYTES;
 // Each item gets at least this much; a batch with more items than fit is delivered in several wakes.
 const MIN_ITEM = 1024;
 // Cut long strings before any JSON work, so a huge value costs one slice instead of repeated serialization.
@@ -45,7 +43,9 @@ function render(w, budget) {
     const whole = line(clean(raw));
     if (Buffer.byteLength(whole) <= budget) return whole;
   }
-  const pointer = `Preview shortened; background_read({id: "${w.id}"}) returns the stored evidence.`;
+  const pointer = w.file
+    ? `Preview shortened. Full evidence: ${w.file}`
+    : `Preview shortened; background_read({id: "${w.id}"}) returns more.`;
   let parsed;
   if (raw.length < 64 * 1024 * 1024)
     try {
@@ -61,13 +61,23 @@ function render(w, budget) {
       "exitCode",
       "signal",
       "outputIncomplete",
+      "outputFile",
     ])
       if (parsed[k] !== undefined) fields[k] = parsed[k];
+  // Job output: keep its end, where errors and final lines are. Other evidence: keep its start.
+  const output = typeof parsed?.output === "string" ? parsed.output : undefined;
+  const tailOf = (t, n) => {
+    if (t.length <= n) return t;
+    let start = t.length - n;
+    if (/[\uDC00-\uDFFF]/u.test(t[start])) start++;
+    return "…" + t.slice(start);
+  };
   for (let n = Math.floor(budget / 2); n >= 16; n = Math.floor(n / 2)) {
     const keep = { note: pointer };
     for (const [k, v] of Object.entries(fields))
       keep[k] = typeof v === "string" ? brief(v, Math.floor(n / 4)) : v;
-    keep.preview = brief(raw, n);
+    if (output !== undefined) keep.outputEnd = tailOf(output, n);
+    else keep.preview = brief(raw, n);
     const candidate = line(clean(JSON.stringify(keep)));
     if (Buffer.byteLength(candidate) <= budget) return candidate;
   }
@@ -213,11 +223,10 @@ export function delivery(
   }
   // Returns the notice for as many items as fit the budget, and those items. The rest stay ready for the next wake.
   function message(ws) {
-    const total = wakeBudget(getCtx());
-    // At most 256 per wake keeps every pointer in a wake readable: finished watches are kept 1024 deep.
+    const total = WAKE_BYTES;
     const count = Math.max(
       1,
-      Math.min(ws.length, 256, Math.floor(total / MIN_ITEM)),
+      Math.min(ws.length, Math.floor(total / MIN_ITEM)),
     );
     const items = ws.slice(0, count);
     const per = Math.floor(total / count);
