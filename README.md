@@ -1,56 +1,68 @@
 # Pi Background
 
-Run a shell job, wait for a fact, or delegate a judgment. A job executes once. A watch decides when the creating agent needs another turn. Polling a tool with a jq filter does not call a model.
+Let your Pi agent run work in the background and get woken up when it needs to act.
 
 ```sh
 pi install git:github.com/zenworr/pi-background@main
 ```
 
-Requires Pi 1.9+, Node 24+, and Bash on Linux or macOS. Tool probes require `jq`.
+Requires Pi 1.9+, Node 24+, Bash, and `jq`. Linux or macOS.
 
-### Run a job
-
-```js
-return await tools.background_run({ command: 'npm test', wakeOnExit: true });
-```
-
-This returns a job `id` and an exit `watchId`. Omit `wakeOnExit` to run silently. Attach `background_watch({jobId})` later, including after a retained job has exited. Direct exit watches wake on any exit code.
-
-### Wait for a fact
+## Run a command
 
 ```js
-return await tools.background_watch({
-  tool: 'build_status', args: { build: 42 },
-  filter: 'select(.state == "failed") | {state, url}',
-  intervalSeconds: 30, timeoutSeconds: 900
-});
+background_run({ command: "npm test", wakeOnExit: true })
 ```
 
-Use a result reader, not the action that starts work. The first check runs promptly. Later checks wait for the previous one, then the interval (60 s by default). The filter receives structured content when available, otherwise text. Check the result envelope for native MCP tools. `null` or no output keeps waiting; the first other output, including `false`, wakes Pi once.
+## Wait for something
 
-### Delegate a judgment
-
-First select a manager model **and** effort with **Model** in the `/background` menu, `/background model`, or `/background model provider/model effort`. In the TUI, type to filter models as in Pi's `/model` picker, then choose the manager effort. This does not change the main session model. No default or fallback model is used: without a selection, or if the selected model is no longer available, `intent` is refused with an error that names the model-free alternatives, and nothing is created. The selection is user-local in `background-manager.json` in Pi's agent directory. Deterministic watches and jobs do not require it.
+Check a tool every 30 seconds and wake the agent when the filter matches:
 
 ```js
-return await tools.background_watch({
-  intent: 'Watch build 42 in acme/api. Wake me for a code regression. If a runner retry is underway, keep watching. Finish quietly if it passes.',
-  label: 'API build 42'
-});
+background_watch({
+  tool: "build_status", args: { build: 42 },
+  filter: 'select(.state == "failed")',
+  intervalSeconds: 30
+})
 ```
 
-The manager gets the intent, relevant tool evidence and a short previous observation, not the creator's conversation. It can inspect using the creator's callable tools. It calls tools directly rather than through Code Mode; it cannot start or cancel its own jobs or watches. Its mandate is to investigate, not to change work; this is **not a read-only sandbox**. A managed watch sends that evidence to the selected provider. It can finish quietly, escalate, report that it is blocked, or set a jq probe that calls **the manager**, not the creator, when a result matches. It can also watch for a change in a small result it already inspected, or schedule a timed reevaluation. A blocked watch ends and wakes the creator once with JSON evidence: `reason` (including the provider's own error, such as a quota limit), `intent`, the manager's `lastNote` and `lastProbe`, and `jobId` if any. The creator can recreate the watch, switch to a model-free watch, or tell the user. There are no automatic retries. Manager requests are recorded as `background_manager` usage; model-free probes do not call the manager.
+Or wake it when a job exits:
 
-Use `{jobId, intent}` to have the manager evaluate an exit, without model polling while the process runs. One job has one completion watch; don't add `wakeOnExit` first if you want managed evaluation. Give jobs and watches descriptive labels, and include stable resource identifiers in intents.
+```js
+background_watch({ jobId: "job_…" })
+```
 
-### Delivery and cleanup
+## Let a cheaper model decide
 
-Ready results join an active run at settlement. Before starting a new idle turn the extension asks Pi to compact using its configured compactor, then delivers the batch. Already compacted or too small means proceed. A cancelled or failed compaction keeps evidence pending for the next run; use `/background retry` to try idle delivery again. Turn this off with **Compaction** in the `/background` menu or `/background compaction off` (on by default; stored in `background.json` in Pi's agent directory). If another extension stops the run before the notice reaches the model, the result stays pending and is delivered on the next idle wake. The extension's cache-warming vote is unchanged.
+Describe what matters. A manager model watches and wakes the agent only when needed:
 
-Before a run settles, a changed set of still-running work can prompt one cleanup step. Cancel only work no longer needed. There is no automatic turn-end cancellation.
+```js
+background_watch({
+  intent: "Watch build 42 in acme/api. Wake me for a real failure; ignore runner retries."
+})
+```
 
-- `background_list({})` or `/background status`: inspect this branch (in print and RPC modes, `/background status` returns a text summary). `includeFinished: true` includes recent finished records.
-- `background_read({id})`: get the result and outcome. Like Pi's bash tool, a result or wake shows at most 50 KB / 2,000 lines: the end of job output and the start of watch evidence. When it is shortened, `outputFile` or `evidenceFile` names a private file (mode 0600) that holds all of it; read or search it with your usual tools. Pass the last `cursor` to read only newer job output. Output files are removed with the handles (branch switch, reload, quit).
-- `background_cancel({id})`: cancelling a watch stops its wait, **not** its job. Cancelling a job stops its process group and suppresses its pending exit watch, even after the job has exited.
+Choose the manager model first with `/background model`.
 
-Jobs and watches have no overall deadline unless you set `timeoutSeconds`. Switching branches, reloading Pi, quitting, or disposing an SDK session clears the handles and stops managed work. `/reload` loads changed extension code.
+## Check, read, cancel
+
+```js
+background_list({})
+background_read({ id })
+background_cancel({ id })
+```
+
+Large output is saved to a file; the result gives its path.
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `/background status` | Show jobs and watches |
+| `/background model` | Choose the manager model |
+| `/background compaction on\|off` | Compact before waking the agent (default on) |
+| `/background retry` | Retry a held wake |
+
+## License
+
+MIT
