@@ -4,8 +4,8 @@ import { controller } from "./controller.ts";
 import { clean } from "./notices.ts";
 const str = T.String({ minLength: 1 }),
   opt = T.Optional,
-  sec = opt(T.Integer({ minimum: 1, maximum: 604800 })),
-  label = opt(T.String({ maxLength: 80 }));
+  sec = opt(T.Integer({ minimum: 1 })),
+  label = opt(T.String());
 const object = (p) => T.Object(p, { additionalProperties: false }),
   kind = T.Union([T.Literal("job"), T.Literal("watch")]);
 const namespace = {
@@ -38,6 +38,7 @@ const outputs = {
     ...meta,
     output: opt(T.String()),
     cursor: opt(T.Integer()),
+    more: opt(T.Boolean()),
     dropped: opt(T.Integer()),
     outputIncomplete: opt(T.Boolean()),
     exitCode: opt(nullable(T.Integer())),
@@ -135,7 +136,6 @@ export default function background(pi) {
       intent: opt(
         T.String({
           minLength: 1,
-          maxLength: 4096,
           description:
             "Self-contained goal: name the resource and when to wake you. The manager does not see this conversation.",
         }),
@@ -148,7 +148,6 @@ export default function background(pi) {
       timeoutSeconds: opt(
         T.Integer({
           minimum: 1,
-          maximum: 604800,
           description:
             "Watch deadline from registration; does not stop the job.",
         }),
@@ -200,7 +199,7 @@ export default function background(pi) {
     "background_read",
     "Read a background result",
     "Read job output or stored watch evidence",
-    "Read job output and exit state or selected watch evidence. Pass the last job cursor for new output; dropped counts unavailable UTF-16 units.",
+    "Read job output and exit state, or watch evidence. Large results come in pages: when more is true, pass the returned cursor. dropped counts output no longer kept.",
     object({
       id: str,
       cursor: opt(T.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
@@ -240,16 +239,33 @@ export default function background(pi) {
       );
     },
   );
-  pi.registerCommand("background-retry", {
-    description:
-      "Retry pending background delivery after compaction was declined or failed",
-    handler: async (_args, ctx) => retry(ctx),
-  });
   const actions = [
     { value: "status", label: "Status — inspect jobs and watches" },
     { value: "model", label: "Model — configure manager model and effort" },
+    { value: "compaction", label: "Compaction — compact before waking" },
     { value: "retry", label: "Retry — deliver results held after compaction" },
   ];
+  async function compaction(arg, ctx) {
+    const { settings, update } = await import("./settings.ts");
+    const current = settings().compactBeforeWake;
+    let next;
+    if (arg === "on" || arg === "off") next = arg === "on";
+    else if (!arg && ctx.mode === "tui") {
+      const choice = await ctx.ui.select(
+        `Compact before waking the agent (now ${current ? "on" : "off"})`,
+        ["on", "off"],
+      );
+      if (!choice) return;
+      next = choice === "on";
+    } else if (!arg) next = !current;
+    else return say(ctx, "Use /background compaction [on|off]");
+    await update({ compactBeforeWake: next });
+    say(ctx, `Compaction before background wakes: ${next ? "on" : "off"}`);
+  }
+  function say(ctx, text) {
+    if (ctx.mode === "print") process.stdout.write(text + "\n");
+    else ctx.ui.notify(text, "info");
+  }
   function retry(ctx) {
     const n = c.retry();
     const text = n
@@ -303,9 +319,11 @@ export default function background(pi) {
         return configure(rest.join(" "), ctx);
       }
       if (action === "retry" && !rest.length) return retry(ctx);
+      if (action === "compaction" && rest.length <= 1)
+        return compaction(rest[0] ?? "", ctx);
       if (action !== "status" || rest.length) {
         const usage =
-          "Use /background status, /background model [provider/model effort] or /background retry";
+          "Use /background status, /background model [provider/model effort], /background compaction [on|off] or /background retry";
         if (ctx.mode === "print") process.stderr.write(usage + "\n");
         else ctx.ui.notify(usage, "info");
         return;

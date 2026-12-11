@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import extension from "../src/index.ts";
 import { REQUEST, CHANGED } from "../src/status.mjs";
-import { bounded } from "../src/sample.ts";
 function fixture(t, executeTool) {
   const handlers = new Map(),
     ev = new Map(),
@@ -126,18 +125,18 @@ test("cancel exit watch leaves live job, permits rearm; stop job suppresses unse
 test("ignored abort retains physical sample slots over navigation; snapshots exclude inputs", async (t) => {
   let releases = [];
   const f = fixture(t, () => new Promise((r) => releases.push(r)));
-  for (let i = 0; i < 4; i++)
+  for (let i = 0; i < 16; i++)
     await f.call("watch", {
       tool: "read-fake",
       args: { secret: "hidden" },
       filter: ".",
     });
-  await until(() => releases.length === 4);
+  await until(() => releases.length === 16);
   await f.emit("session_tree", {});
-  assert.equal(f.snapshot().counts.inFlightSamples, 4);
+  assert.equal(f.snapshot().counts.inFlightSamples, 16);
   let w = await f.call("watch", { tool: "read-fake", args: {}, filter: "." });
   await delay(40);
-  assert.equal(releases.length, 4);
+  assert.equal(releases.length, 16);
   await f.call("cancel", w);
   assert.equal(f.snapshot().quiescence, "busy");
   for (const r of releases) r({ result: { content: [] } });
@@ -159,18 +158,13 @@ test("tool watch accepts false as evidence; status event does not include result
   assert.match(message.content, /"evidence":"false"/);
   assert.doesNotMatch(JSON.stringify(snaps), /secret|evidence/);
 });
-test("invalid watch parameters, oversize values and excessive depth are rejected", async (t) => {
+test("invalid watch parameters are rejected; large arguments are accepted", async (t) => {
   const f = fixture(t);
   await assert.rejects(f.call("watch", { jobId: "x", filter: "." }), /choose/);
-  await assert.rejects(
-    f.call("watch", {
-      tool: "read-fake",
-      args: { key: "x".repeat(32769) },
-      filter: ".",
-    }),
-    /capacity/,
-  );
-  let v = 1;
-  for (let i = 0; i < 40; i++) v = { v };
-  assert.throws(() => bounded(v), /capacity/);
+  const w = await f.call("watch", {
+    tool: "read-fake",
+    args: { key: "x".repeat(1024 * 1024) },
+    filter: "empty",
+  });
+  assert.match(w.id, /^watch_/);
 });

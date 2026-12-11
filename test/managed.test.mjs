@@ -216,7 +216,10 @@ test("managed probes use no model on unchanged polls, then investigate once; no 
   };
   pi.emit("session_start", {}, ctx);
   t.after(() => pi.emit("session_shutdown", {}, ctx));
-  await assert.rejects(c.watch({ intent: "monitor status" }, ctx), /no background manager model is selected.*Ask the user.*\{jobId\}/);
+  await assert.rejects(
+    c.watch({ intent: "monitor status" }, ctx),
+    /no background manager model is selected.*Ask the user.*\{jobId\}/,
+  );
   assert.equal(requests, 0);
   await writeFile(
     join(dir, "background-manager.json"),

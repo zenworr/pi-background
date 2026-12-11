@@ -3,7 +3,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { CHANGED, REQUEST } from "./status.mjs";
 import { delivery, clip } from "./notices.ts";
-import { readOutput } from "./output.ts";
+import { readOutput, page } from "./output.ts";
+import { settings, reload as reloadSettings } from "./settings.ts";
+import { later, cancel as cancelTimer } from "./timer.ts";
 const metadata = (x) => ({
   id: x.id,
   kind: x.kind,
@@ -121,14 +123,22 @@ export function controller(pi) {
     return x;
   }
   function prune(kind) {
-    // Keep more finished watches than one batch can hold (64), so a notice that points at background_read
-    // still resolves after the whole batch is delivered. Jobs keep 32: their output is the costly part.
+    // Finished records stay readable for a while. Jobs keep fewer: each can hold megabytes of output in memory.
     const done = all()
       .filter((x) => x.kind === kind && !live(x))
       .sort((a, b) => a.endedAt - b.endedAt);
-    const keep = kind === "watch" ? 128 : 32;
+    const keep = kind === "watch" ? 1024 : 128;
     for (const x of done.slice(0, Math.max(0, done.length - keep)))
       records.delete(x.id);
+    if (kind !== "job") return;
+    // Memory, not count, is the real limit for finished output: past 256 Mi units in total, the oldest finished
+    // jobs give up their output (their status stays readable and reports it as dropped).
+    let total = 0;
+    for (const x of done.toReversed()) {
+      if (!records.has(x.id) || !x.tail) continue;
+      total += x.tail.length;
+      if (total > 256 * 1024 * 1024) x.tail = "";
+    }
   }
   function take(w) {
     if (w.jobId && records.has(w.jobId))
@@ -146,10 +156,11 @@ export function controller(pi) {
     take,
     changed,
     () => all().filter((x) => live(x) && x.state !== "ready"),
+    settings,
   );
   function stopWait(w) {
-    clearTimeout(w.timer);
-    clearTimeout(w.deadline);
+    cancelTimer(w.timer);
+    cancelTimer(w.deadline);
     w.ctrl?.abort();
     scheduledChecks = scheduledChecks.filter((f) => f.w !== w);
     w.params = undefined;
@@ -162,20 +173,25 @@ export function controller(pi) {
     w.state = "ready";
     w.sequence = ++sequence;
     w.outcome = outcome;
-    w.evidence = clip(evidence ?? "", 8192);
+    w.evidence = evidence ?? "";
     stopWait(w);
     changed();
     notices.notify();
   }
   function finishLink(w, j) {
-    const output = readOutput(j).output;
+    const latest = readOutput(j);
+    const output = latest.output;
     if (w.state !== "waiting") return;
     const evidence = JSON.stringify({
       jobId: j.id,
       exitCode: j.exitCode,
       signal: j.signal,
       reason: j.reason,
-      output: output.slice(-1536),
+      output,
+      // Earlier output not included here; background_read({id: jobId, cursor: 0}) pages through what is kept.
+      ...(latest.skipped || latest.dropped
+        ? { earlierOutput: (latest.skipped ?? 0) + latest.dropped }
+        : {}),
       outputIncomplete: j.incomplete,
     });
     if (w.manager) {
@@ -198,7 +214,6 @@ export function controller(pi) {
         return w;
       }
     }
-    if (active("watch").length >= 64) fail("capacity: too many watches");
     const w = add("watch", p.label);
     w.jobId = j.id;
     w.source = "job";
@@ -210,14 +225,14 @@ export function controller(pi) {
   }
   function deadline(w, s) {
     if (s)
-      w.deadline = setTimeout(() => {
+      w.deadline = later(() => {
         if (w.state === "waiting") w.unanswered = true;
         if (w.manager) quiet(w, "blocked", "Watch deadline reached");
         else finish(w, "timeout");
-      }, s * 1000).unref();
+      }, s * 1000);
   }
   function drain() {
-    while (samples < 4 && scheduledChecks.length) {
+    while (samples < 16 && scheduledChecks.length) {
       const f = scheduledChecks.shift();
       samples++;
       dirty = true; // Fresh requests see physical occupancy; do not repaint a waiting watch.
@@ -241,7 +256,7 @@ export function controller(pi) {
             queuedProjects.shift()?.();
           });
       };
-      if (projectors >= 2) queuedProjects.push(go);
+      if (projectors >= 8) queuedProjects.push(go);
       else go();
     });
   }
@@ -256,29 +271,15 @@ export function controller(pi) {
         : typeof v === "string"
           ? v
           : JSON.stringify(v);
-    // Wake notices carry at most ~2 KiB per item, measured after JSON escaping. Keep this evidence valid JSON
-    // inside that budget, shrinking the least useful fields first (probe, note, intent) and the reason last.
-    const build = (k) =>
-      JSON.stringify({
-        reason: clip(text(reason) ?? "", Math.max(120, Math.floor(500 * k))),
-        intent: w.intent && clip(w.intent, Math.max(80, Math.floor(400 * k))),
-        lastNote:
-          m?.note && k > 0.3 ? clip(m.note, Math.floor(240 * k)) : undefined,
-        lastProbe:
-          m?.probe && k > 0.3
-            ? {
-                tool: clip(m.probe.tool, 64),
-                args: clip(text(m.probe.args) ?? "", Math.floor(160 * k)),
-                filter:
-                  m.probe.filter && clip(m.probe.filter, Math.floor(240 * k)),
-              }
-            : undefined,
-        jobId: w.jobId,
-      });
-    let k = 1,
-      evidence = build(k);
-    while (Buffer.byteLength(JSON.stringify(evidence)) > 1900 && k > 0.05)
-      evidence = build((k *= 0.75));
+    const evidence = JSON.stringify({
+      reason: text(reason) ?? "",
+      intent: w.intent,
+      lastNote: m?.note,
+      lastProbe: m?.probe
+        ? { tool: m.probe.tool, args: m.probe.args, filter: m.probe.filter }
+        : undefined,
+      jobId: w.jobId,
+    });
     return finish(w, "blocked", evidence);
   }
   function quiet(w, outcome, evidence) {
@@ -296,9 +297,10 @@ export function controller(pi) {
     const m = w.manager,
       signal = w.ctrl.signal;
     // Report the stall even if a nested tool ignores abort. Its physical slot stays occupied until it returns.
+    // Only a hung provider or tool trips this; a working evaluation finishes far sooner.
     const guard = setTimeout(
-      () => blocked(w, "Manager evaluation timed out after 180 s"),
-      180000,
+      () => blocked(w, "Manager evaluation timed out after 30 minutes"),
+      30 * 60 * 1000,
     ).unref();
     try {
       const { evaluate } = await import("./manager.ts");
@@ -339,7 +341,7 @@ export function controller(pi) {
         quiet(
           w,
           "blocked",
-          `Manager evaluation failed: ${String(e?.message || e).slice(0, 500)}`,
+          `Manager evaluation failed: ${String(e?.message || e)}`,
         );
     } finally {
       clearTimeout(guard);
@@ -378,7 +380,7 @@ export function controller(pi) {
           return;
         }
         w.manager.lastHit = signature;
-        w.manager.evidence = clip(hit, 4096);
+        w.manager.evidence = hit;
         w.params = undefined;
         await manage(w);
       } else if (hit) finish(w, "match", hit);
@@ -389,21 +391,17 @@ export function controller(pi) {
     } catch (e) {
       if (!signal.aborted)
         w.manager
-          ? quiet(
-              w,
-              "blocked",
-              `Probe failed: ${String(e?.message).slice(0, 256)}`,
-            )
-          : finish(w, "check_error", String(e.message).slice(0, 256));
+          ? quiet(w, "blocked", `Probe failed: ${String(e?.message)}`)
+          : finish(w, "check_error", String(e.message));
     }
   }
   function queue(w, ms) {
-    w.timer = setTimeout(() => {
+    w.timer = later(() => {
       if (w.state === "waiting") {
         scheduledChecks.push(Object.assign(() => sample(w), { w }));
         drain();
       }
-    }, ms).unref();
+    }, ms);
   }
   function assertOwner(c) {
     if (closing || !ctx || c.sessionManager.getSessionId() !== sessionId)
@@ -416,14 +414,8 @@ export function controller(pi) {
     signal?.throwIfAborted();
     assertOwner(c);
     if (gen !== generation) fail("unavailable: session changed");
-    if (
-      process.platform === "win32" ||
-      Buffer.byteLength(p.command) > 65536 ||
-      !p.command.trim()
-    )
-      fail("invalid: requires POSIX and a command of at most 64 KiB");
-    if (physicalJobs >= 64 || (p.wakeOnExit && active("watch").length >= 64))
-      fail("capacity: background limit");
+    if (process.platform === "win32" || !p.command.trim())
+      fail("invalid: requires POSIX and a non-empty command");
     const j = add("job", p.label);
     Object.assign(j, { tail: "", end: 0, incomplete: false });
     const w = p.wakeOnExit ? link(j, {}) : null;
@@ -464,8 +456,7 @@ export function controller(pi) {
     const gen = generation;
     let managed;
     if (p.intent !== undefined) {
-      if (!p.intent.trim() || Buffer.byteLength(p.intent) > 4096)
-        fail("invalid: intent must be 1..4096 bytes");
+      if (!p.intent.trim()) fail("invalid: intent must not be empty");
       const { selection } = await import("./manager.ts");
       managed = {
         intent: p.intent,
@@ -484,7 +475,6 @@ export function controller(pi) {
       return { id: link(j, p, managed).id };
     }
     if (managed) {
-      if (active("watch").length >= 64) fail("capacity: too many watches");
       const w = Object.assign(add("watch", p.label), managed, {
         source: "manager",
       });
@@ -492,12 +482,6 @@ export function controller(pi) {
       queue(w, 0);
       return { id: w.id };
     }
-    const { bounded } = await import("./sample.ts");
-    signal?.throwIfAborted();
-    assertOwner(c);
-    if (gen !== generation) fail("unavailable: session changed");
-    if (Buffer.byteLength(p.filter) > 4096) fail("capacity: filter too large");
-    bounded(p.args, 32768, 4096);
     const names = c.tools.map((t) => t.name);
     const alias = (n) => n.replace(/^[0-9]|[^a-zA-Z0-9_$]/gu, "_");
     let matches = names.includes(p.tool)
@@ -505,7 +489,6 @@ export function controller(pi) {
       : names.filter((n) => alias(n) === p.tool);
     if (matches.length !== 1 || matches[0] === "background_watch")
       fail("invalid: ambiguous, recursive or unavailable source");
-    if (active("watch").length >= 64) fail("capacity: too many watches");
     const w = add("watch", p.label);
     Object.assign(w, {
       source: matches[0],
@@ -531,13 +514,19 @@ export function controller(pi) {
         error: x.error,
         durationMs: (x.endedAt ?? Date.now()) - x.startedAt,
       };
-    if (p.cursor !== undefined) fail("invalid: cursor only applies to jobs");
+    // Evidence is unlimited; page it like job output so one read can't flood the context.
+    const ev = x.evidence ?? "",
+      start = p.cursor ?? 0;
+    if (!Number.isSafeInteger(start) || start < 0 || start > ev.length)
+      fail("invalid: cursor outside available range");
+    const { from, to } = page(ev, start);
     return {
       ...base,
       source: x.source,
       noticeState: x.state,
       outcome: x.outcome,
-      evidence: x.evidence,
+      evidence: ev.slice(from, to),
+      ...(to < ev.length ? { cursor: to, more: true } : {}),
       ...(x.deliveryError ? { error: x.deliveryError } : {}),
     };
   }
@@ -587,6 +576,7 @@ export function controller(pi) {
   // resource cleanups from AgentSession.dispose(), so jobs never outlive the session that owns them.
   let offDispose;
   pi.on("session_start", (_, c) => {
+    reloadSettings();
     ctx = c;
     sessionId = c.sessionManager.getSessionId();
     closing = false;

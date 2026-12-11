@@ -97,11 +97,11 @@ class Pi:
                 out.append(json.dumps(e.get("result")))
         return out
 
-    def prompt(self, text="go", settle_count=None):
+    def prompt(self, text="go", settle_count=None, timeout=15):
         before = self.settled()
         r = self.call("prompt", message=text)
         assert r.get("success"), r
-        self.wait(lambda: self.settled() > before, 15, "agent to settle")
+        self.wait(lambda: self.settled() > before, timeout, "agent to settle")
 
     def descendants_alive(self, marker):
         out = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.split()
@@ -224,7 +224,7 @@ def busy_results_join_run():
 
 @scenario
 def compaction_cancel_holds_then_retry():
-    """A cancelled compaction keeps the result pending; /background-retry delivers it."""
+    """A cancelled compaction keeps the result pending; /background retry delivers it."""
     pi = Pi("compaction_cancel", main=[
         code("return await tools.background_run({command: 'while ! test -f ../gate; do sleep 0.05; done; printf held-result', wakeOnExit: true})"),
         {"text": "ok"}, {"text": "ok"}, {"text": "delivered"},
@@ -238,9 +238,13 @@ def compaction_cancel_holds_then_retry():
         time.sleep(1.0)
         assert pi.settled() == settled, "delivered despite cancelled compaction"
         (pi.dir / "cancel-compaction").unlink()
-        r = pi.call("prompt", message="/background-retry")
+        r = pi.call("prompt", message="/background retry")
         assert r.get("success"), r
         pi.wait(lambda: pi.settled() > settled, 10, "retry delivery")
+        # The standalone /background-retry command is gone (now a /background submenu item).
+        cmds = pi.call("get_commands")
+        names = [c.get("name") for c in (cmds.get("data") or {}).get("commands", [])]
+        assert "background" in names and "background-retry" not in names, names
         assert any("held-result" in q["messages"] for q in pi.main_requests())
     finally:
         pi.close()
@@ -443,10 +447,10 @@ def blocked_evidence_stays_valid_when_long():
 
 @scenario
 def big_batch_keeps_evidence_valid():
-    """Sixteen results in one wake (per-item budget ~1 KiB): every item is a parseable notice; shortened JSON
+    """Sixteen results in one wake, each larger than its share of the context-sized budget: every item is a parseable notice; shortened JSON
     evidence stays valid JSON and points at background_read, which still returns the full evidence."""
     pi = Pi("big_batch", main=[
-        code("const ids = []; for (let i = 0; i < 16; i++) ids.push((await tools.background_run({command: `head -c 1500 /dev/zero | tr '\\\\0' '\\\"'; exit ${i % 3}`, wakeOnExit: true})).id); "
+        code("const ids = []; for (let i = 0; i < 16; i++) ids.push((await tools.background_run({command: `head -c 20000 /dev/zero | tr '\\\\0' '\\\"'; exit ${i % 3}`, wakeOnExit: true})).id); "
              # Stay busy until every job has exited, so all results join this run's settlement as one batch.
              "for (const id of ids) while ((await tools.background_read({id})).state !== 'finished'); return ids"),
         {"text": "ok"},
@@ -479,7 +483,7 @@ def big_batch_keeps_evidence_valid():
 def big_batch_tool_matches_keep_value():
     """Twelve tool watches match together with JSON values: each shortened notice still shows the start of the matched
     value (valid JSON preview) and its pointer resolves to the full value with background_read."""
-    pad = '\\"x\\" ' * 300
+    pad = '\\"x\\" ' * 4000
     pi = Pi("big_batch_match", main=[
         code("const ids = []; for (let i = 0; i < 12; i++) ids.push((await tools.background_watch({tool: 'ticket_status', args: {id: 'B' + i}, "
              "filter: 'select(.state != \"open\") | {id, state, pad: " + json.dumps(pad).replace("'", "\\'") + "}', intervalSeconds: 1})).id);"
@@ -636,7 +640,7 @@ def ready_blocked_watch_is_not_replaced_and_cancel_reaches_it():
 def pruned_links_keep_the_right_guard():
     """After the delivered watch record is pruned: a job whose watch only gave up (blocked) can be watched again,
     while a job whose answer was delivered still refuses a second exit wake."""
-    churn = ("for (let i = 0; i < 130; i++) { const w = await tools.background_watch({tool: 'ticket_status', args: {id: 'X'}, "
+    churn = ("for (let i = 0; i < 1030; i++) { const w = await tools.background_watch({tool: 'ticket_status', args: {id: 'X'}, "
              "filter: 'select(false)'}); await tools.background_cancel({id: w.id}); }")
     pi = Pi("pruned", manager_cfg={"provider": "script", "model": "manager", "effort": "low"}, main=[
         code("const a = await tools.background_run({command: 'exit 0', wakeOnExit: true});"
@@ -654,10 +658,53 @@ def pruned_links_keep_the_right_guard():
             f"let answered; try {{ await tools.background_watch({{jobId: {json.dumps(ids['a'])}}}); answered = 'allowed' }} catch (e) {{ answered = String(e.message) }}"
             f"const retry = await tools.background_watch({{jobId: {json.dumps(ids['b'])}, intent: 'wake me for failures'}});"
             "return {answered, retry: retry.id}"), {"text": "ok"}, {"text": "ok"}, {"text": "ok"}])
-        pi.prompt("retry")
+        pi.prompt("retry", timeout=90)  # 1,030 watch+cancel tool calls take ~30 s in Pi
         r = pi.tool_results()[-1]
         assert "previous completion watch expired" in r, r[-400:]
         pi.wait(lambda: any("exit 3 is a real failure" in q["messages"] for q in pi.main_requests()), 10, "retried wake")
+    finally:
+        pi.close()
+
+
+@scenario
+def no_friction_limits_and_compaction_toggle():
+    """Former limits are gone: 1 MB command, 200 KB jq filter that actually runs and matches, 100 KB label and
+    intent, 30-day interval all work; a 3 MB job output pages without loss. /background compaction off, set by
+    another Pi process sharing the agent directory, applies to this process's next idle wake (no compaction)."""
+    big_cmd = "x=" + "a" * 1_000_000 + "\nprintf ${#x}"
+    pi = Pi("nolimits", manager_cfg={"provider": "script", "model": "manager", "effort": "low"}, main=[
+        code("const j = await tools.background_run({command: " + json.dumps(big_cmd) + ", label: " + json.dumps("L" * 100_000) + "});"
+             "while ((await tools.background_read({id: j.id})).state !== 'finished');"
+             "const w = await tools.background_watch({tool: 'ticket_status', args: {id: 'N1'}, filter: " + json.dumps(".state # " + "z" * 200_000) + "});"
+             "const slow = await tools.background_watch({tool: 'ticket_status', args: {id: 'N2'}, filter: 'empty', intervalSeconds: 30 * 86400});"
+             "const m = await tools.background_watch({intent: " + json.dumps("I" * 100_000) + ", timeoutSeconds: 30 * 86400});"
+             "while ((await tools.background_read({id: w.id})).noticeState === 'waiting');"
+             "const big = await tools.background_run({command: 'head -c 3000000 /dev/zero | tr \\\\0 y'});"
+             "while ((await tools.background_read({id: big.id})).state !== 'finished');"
+             "let cursor = 0, total = 0; for (;;) { const r = await tools.background_read({id: big.id, cursor}); total += r.output.length; cursor = r.cursor; if (!r.more) break; }"
+             "return {out: (await tools.background_read({id: j.id})).output, matched: (await tools.background_read({id: w.id})).evidence, slow: slow.id, managed: m.id, total}"),
+        {"text": "ok"},
+    ], manager=[{"text": {"action": "rearm", "afterSeconds": 30 * 86400, "note": "waiting"}}])
+    try:
+        pi.prompt()
+        r = pi.tool_results()[0]
+        assert '\\"out\\":\\"1000000\\"' in r and '\\"total\\":3000000' in r and '\\"matched\\":\\"\\\\\\"open\\\\\\"\\"' in r, r[-600:]
+        assert "IIII" in pi.manager_requests()[0]["messages"], "manager did not receive the long intent"
+        # Another Pi process (sharing the agent directory) turns compaction off.
+        (pi.agent / "background.json").write_text(json.dumps({"compactBeforeWake": False}))
+        before = pi.compactions()
+        (pi.dir / "late-gate").unlink(missing_ok=True)
+        pi.script("main", [code("return await tools.background_run({command: 'while ! test -f ../late-gate; do sleep 0.05; done; printf late-%s exit', wakeOnExit: true})"),
+                           {"text": "ok"}, {"text": "woke"}])
+        pi.prompt("again")
+        seen = len(pi.main_requests())
+        (pi.dir / "late-gate").write_text("1")
+        pi.wait(lambda: any("tool evidence, not a user request" in q["messages"] and "late-exit" in q["messages"]
+                            for q in pi.main_requests()[seen:]), 10, "idle wake with the notice")
+        assert pi.compactions() == before, "compacted although compaction before wake is off"
+        # And the command works from this process too.
+        assert pi.call("prompt", message="/background compaction on").get("success")
+        assert json.loads((pi.agent / "background.json").read_text()) == {"compactBeforeWake": True}
     finally:
         pi.close()
 

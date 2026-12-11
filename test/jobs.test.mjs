@@ -84,16 +84,29 @@ test("a handle runs once, returns both streams and the exit code, and supports i
   assert.equal((await p.cancel(id)).changed, false);
 });
 
-test("bounded output says how much was lost and preserves non-ASCII text", async (t) => {
+test("large output is kept whole, paged by cursor, and preserves non-ASCII text", async (t) => {
   const p = await setup(t);
   const id = await p.start(
-    "head -c 100000 /dev/zero | tr '\\0' x; printf '🐈ok'",
+    "head -c 3000000 /dev/zero | tr '\\0' x; printf '🐈ok'",
   );
   const r = await p.end(id);
-  assert.equal(r.cursor, 100004);
-  assert.equal(r.dropped + r.output.length, r.cursor);
-  assert.ok(r.output.length <= 16384);
+  // Without a cursor: the latest page (1 Mi units). Nothing was evicted; earlier kept output is "skipped".
+  assert.equal(r.cursor, 3000004);
+  assert.equal(r.dropped, 0);
+  assert.equal(r.skipped + r.output.length, r.cursor);
+  assert.equal(r.output.length, 1024 * 1024);
   assert.ok(r.output.endsWith("🐈ok"));
+  // From the start: pages until the end with no gap.
+  let cursor = 0,
+    total = 0;
+  for (;;) {
+    const page = await p.read(id, cursor);
+    assert.equal(page.dropped, 0);
+    total += page.output.length;
+    cursor = page.cursor;
+    if (!page.more) break;
+  }
+  assert.equal(total, 3000004);
   assert.equal((await p.read(id, r.cursor - 2)).output, "ok");
   await assert.rejects(p.read(id, r.cursor + 1), /outside available range/);
 });
@@ -166,7 +179,7 @@ test("exit drains a final burst before returning the terminal status", async (t)
   );
   const r = await p.end(id);
   assert.equal(r.cursor, 262149);
-  assert.equal(r.output, "A".repeat(16379) + "FINAL");
+  assert.equal(r.output, "A".repeat(262144) + "FINAL");
 });
 
 test("failed launch becomes a terminal result", async (t) => {
@@ -197,7 +210,7 @@ test("old completions expire without evicting live work", async (t) => {
   const live = await p.start("exec sleep 60");
   const first = await p.start("true");
   await p.end(first);
-  for (let i = 0; i < 32; ++i) await p.end(await p.start("true"));
+  for (let i = 0; i < 128; ++i) await p.end(await p.start("true"));
   await assert.rejects(p.read(first), /unknown or expired/);
   assert.equal((await p.read(live)).state, "running");
 });

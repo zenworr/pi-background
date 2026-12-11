@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { delivery } from "../src/notices.ts";
-import { bounded, sampleValue } from "../src/sample.ts";
 import { controller } from "../src/controller.ts";
 function hooks() {
   const handlers = new Map(),
@@ -16,24 +15,14 @@ function hooks() {
     },
   };
 }
-test("oversize arrays and non-text content rejected before inspecting values", () => {
-  let a = Array(1500000);
-  Object.defineProperty(a, 0, {
-    get() {
-      throw Error("walked value");
-    },
-  });
-  assert.throws(() => bounded(a), /capacity/);
-  assert.throws(() => sampleValue({ content: a }), /capacity/);
-});
-test("escaped batch fits encoded budget; grace cannot retire a competing run", (t) => {
+test("a large batch stays within the context-sized budget; grace cannot retire a competing run", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const pi = hooks(),
     items = Array.from({ length: 8 }, (_, i) => ({
       id: `watch_${i}`,
       source: "reader",
       outcome: "match",
-      evidence: '\\"'.repeat(4096),
+      evidence: '\\"'.repeat(200000),
     }));
   let idle = true,
     token;
@@ -59,16 +48,20 @@ test("escaped batch fits encoded budget; grace cannot retire a competing run", (
   const {
     messages: [m],
   } = pi.handlers.get("context")({ messages: [{ ...token, role: "custom" }] });
-  assert(Buffer.byteLength(m.content) <= 24576);
-  for (const line of m.content.split("\n").slice(1))
-    assert(
-      Buffer.byteLength(JSON.stringify(JSON.parse(line).evidence)) <= 2048,
-    );
+  // No model in this fixture: the default budget is 256 KiB for the whole batch.
+  assert(
+    Buffer.byteLength(m.content) <= 300 * 1024,
+    Buffer.byteLength(m.content),
+  );
+  for (const line of m.content.split("\n").slice(1)) {
+    const ev = JSON.parse(JSON.parse(line).evidence);
+    assert.match(ev.note, /background_read/);
+  }
   pi.handlers.get("agent_settled")({});
   assert.equal(d.pending(), false);
   d.reset();
 });
-test("a rejected projection input does not starve later checks", async () => {
+test("a failing projection does not starve later checks", async () => {
   const pi = hooks();
   pi.sendMessage = () => {};
   const ctx = {
@@ -79,17 +72,22 @@ test("a rejected projection input does not starve later checks", async () => {
     hasPendingMessages: () => false,
     tools: [{ name: "query" }],
     executeTool: async (_, p) => ({
-      result: { structuredContent: p.large ? Array(20000).fill(1) : false },
+      result: { structuredContent: p.bad ? 1 : false },
     }),
   };
   const c = controller(pi);
   pi.handlers.get("session_start")({}, ctx);
   try {
     const ids = [];
-    for (const large of [true, true, false])
+    // ".[0]" on a number is a jq error; the third watch must still run.
+    for (const bad of [true, true, false])
       ids.push(
-        (await c.watch({ tool: "query", args: { large }, filter: "." }, ctx))
-          .id,
+        (
+          await c.watch(
+            { tool: "query", args: { bad }, filter: bad ? ".[0]" : "." },
+            ctx,
+          )
+        ).id,
       );
     for (let i = 0; i < 100 && ids.some((id) => !c.read({ id }).outcome); i++)
       await delay(10);

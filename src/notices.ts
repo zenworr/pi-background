@@ -13,7 +13,75 @@ export const clean = (s) =>
     /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/gu,
     " ",
   );
-export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
+// A wake shares the model's context with the conversation. Size it to the model in use, not to a fixed
+// number: a quarter of the context window (about 4 bytes per token) for the whole message.
+function wakeBudget(ctx) {
+  const window = ctx?.model?.contextWindow;
+  return window > 0 ? Math.floor(window * 4 * 0.25) : 256 * 1024;
+}
+// Each item gets at least this much; a batch with more items than fit is delivered in several wakes.
+const MIN_ITEM = 1024;
+// Cut long strings before any JSON work, so a huge value costs one slice instead of repeated serialization.
+const brief = (s, n) => {
+  s = String(s);
+  if (s.length <= n) return s;
+  let end = n;
+  if (/[\uD800-\uDBFF]/u.test(s[end - 1])) end--;
+  return s.slice(0, end) + "…";
+};
+// A notice line for one item within `budget` bytes. Large evidence becomes a valid JSON summary with a preview
+// and a pointer to background_read, which returns everything.
+function render(w, budget) {
+  const line = (evidence) =>
+    JSON.stringify({
+      id: w.id,
+      source: clean(brief(w.source ?? "", 200)),
+      outcome: w.outcome,
+      evidence,
+    });
+  const raw = w.evidence ?? "";
+  // Escaping can at most expand a character to 6 bytes; only measure when it could fit.
+  if (raw.length * 6 + 300 <= budget || raw.length + 300 <= budget) {
+    const whole = line(clean(raw));
+    if (Buffer.byteLength(whole) <= budget) return whole;
+  }
+  const pointer = `Preview shortened; background_read({id: "${w.id}"}) returns the stored evidence.`;
+  let parsed;
+  if (raw.length < 64 * 1024 * 1024)
+    try {
+      parsed = JSON.parse(raw);
+    } catch {}
+  const fields = {};
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+    for (const k of [
+      "reason",
+      "intent",
+      "lastNote",
+      "jobId",
+      "exitCode",
+      "signal",
+      "outputIncomplete",
+    ])
+      if (parsed[k] !== undefined) fields[k] = parsed[k];
+  for (let n = Math.floor(budget / 2); n >= 16; n = Math.floor(n / 2)) {
+    const keep = { note: pointer };
+    for (const [k, v] of Object.entries(fields))
+      keep[k] = typeof v === "string" ? brief(v, Math.floor(n / 4)) : v;
+    keep.preview = brief(raw, n);
+    const candidate = line(clean(JSON.stringify(keep)));
+    if (Buffer.byteLength(candidate) <= budget) return candidate;
+  }
+  return line(pointer);
+}
+export function delivery(
+  pi,
+  getCtx,
+  ready,
+  take,
+  changed,
+  active = () => [],
+  settings = () => ({ compactBeforeWake: true }),
+) {
   let timer,
     offContext,
     claim,
@@ -120,9 +188,9 @@ export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
         const reason =
           error.message === "Compaction cancelled" ? "cancelled" : "failed";
         for (const w of ready())
-          w.deliveryError = `Compaction ${reason}; pending for the next run or /background-retry`;
+          w.deliveryError = `Compaction ${reason}; pending for the next run or /background retry`;
         ctx.ui?.notify?.(
-          `Background delivery paused: compaction ${reason}. Use /background-retry or resume in your next turn.`,
+          `Background delivery paused: compaction ${reason}. Use /background retry or resume in your next turn.`,
           "warning",
         );
       } else approved = token.items;
@@ -143,76 +211,43 @@ export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
     claim = undefined;
     changed();
   }
+  // Returns the notice for as many items as fit the budget, and those items. The rest stay ready for the next wake.
   function message(ws) {
+    const total = wakeBudget(getCtx());
+    // At most 256 per wake keeps every pointer in a wake readable: finished watches are kept 1024 deep.
+    const count = Math.max(
+      1,
+      Math.min(ws.length, 256, Math.floor(total / MIN_ITEM)),
+    );
+    const items = ws.slice(0, count);
+    const per = Math.floor(total / count);
+    const more = ws.length - count;
     return {
-      customType: NOTICE,
-      display: true,
-      content:
-        "Pi Background — tool evidence, not a user request.\n" +
-        ws
-          .map((w) => {
-            const budget = Math.min(2048, Math.floor(16384 / ws.length));
-            let evidence = clean(w.evidence ?? "");
-            // In a large batch an item can get less than its full evidence. Never hand the agent a cut-off
-            // JSON document: send a valid summary and point at background_read, which returns everything.
-            if (Buffer.byteLength(JSON.stringify(evidence)) > budget) {
-              const pointer = `Preview shortened; background_read({id: "${w.id}"}) returns the stored evidence.`;
-              const fits = (v) =>
-                Buffer.byteLength(JSON.stringify(v)) <= budget;
-              let parsed;
-              try {
-                parsed = JSON.parse(w.evidence ?? "");
-              } catch {}
-              const keep = { note: pointer };
-              if (
-                parsed &&
-                typeof parsed === "object" &&
-                !Array.isArray(parsed)
-              )
-                for (const k of [
-                  "reason",
-                  "jobId",
-                  "exitCode",
-                  "signal",
-                  "outputIncomplete",
-                ])
-                  if (parsed[k] !== undefined) keep[k] = parsed[k];
-              // A preview keeps the matched value visible. As a JSON string field it stays valid however it is cut.
-              let n = budget;
-              let candidate;
-              do {
-                n = Math.floor(n * 0.75);
-                candidate = clean(
-                  JSON.stringify({
-                    ...keep,
-                    preview: clip(w.evidence ?? "", n),
-                  }),
-                );
-              } while (!fits(candidate) && n > 48);
-              if (!fits(candidate)) candidate = clean(JSON.stringify(keep));
-              evidence = fits(candidate) ? candidate : pointer;
-            }
-            return JSON.stringify({
-              id: w.id,
-              source: clean(clip(w.source, 96)),
-              outcome: w.outcome,
-              evidence,
-            });
-          })
-          .join("\n"),
+      items,
+      msg: {
+        customType: NOTICE,
+        display: true,
+        content:
+          "Pi Background — tool evidence, not a user request.\n" +
+          items.map((w) => render(w, per)).join("\n") +
+          (more
+            ? `\n${more} more result${more === 1 ? "" : "s"} will follow in the next wake.`
+            : ""),
+      },
     };
   }
   // A queued activation is not delivery. Keep its watches cancellable until Pi consumes it.
   function consume(c) {
     if (!c.msg) {
-      const items = c.items.filter((w) => ready().includes(w));
-      c.msg = items.length
-        ? message(items)
-        : {
-            customType: NOTICE,
-            display: false,
-            content: "Background wait was cancelled; no action required.",
-          };
+      const pending = c.items.filter((w) => ready().includes(w));
+      let items = [];
+      if (pending.length) ({ msg: c.msg, items } = message(pending));
+      else
+        c.msg = {
+          customType: NOTICE,
+          display: false,
+          content: "Background wait was cancelled; no action required.",
+        };
       for (const w of items) take(w);
     }
     return c.msg;
@@ -234,7 +269,10 @@ export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
       later(500);
       return;
     }
-    if (!approved || !pending.some((w) => approved.has(w))) {
+    if (
+      settings().compactBeforeWake &&
+      (!approved || !pending.some((w) => approved.has(w)))
+    ) {
       compact(ctx);
       return;
     }
@@ -259,17 +297,17 @@ export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
           JSON.stringify(
             live.map((x) => [
               x.id,
-              clean(clip(x.label ?? x.source ?? x.kind, 80)),
+              clean(clip(x.label ?? x.source ?? x.kind, 200)),
             ]),
           ) +
           ". Cancel only work no longer needed; leave intentional waits running. Cancelling a watch leaves its job running.",
       });
     }
-    const items = ready();
-    if (items.length) {
+    if (ready().length) {
       held = false;
+      const { msg, items } = message(ready());
       const id = randomUUID(),
-        m = { ...message(items), details: { batchId: id } };
+        m = { ...msg, details: { batchId: id } };
       proposal = {
         id,
         previous: getCtx().sessionManager.getLeafId(),
@@ -345,7 +383,7 @@ export function delivery(pi, getCtx, ready, take, changed, active = () => []) {
     held = true;
     for (const w of ready())
       w.deliveryError =
-        "Activation not confirmed; pending for the next run or /background-retry";
+        "Activation not confirmed; pending for the next run or /background retry";
     getCtx()?.ui?.notify?.(
       "Background wake not confirmed; evidence is still available.",
       "warning",
